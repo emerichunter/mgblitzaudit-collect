@@ -1,0 +1,260 @@
+// =============================================================================
+//  mgblitzaudit — tests/mongo/seed-ALL.js
+//  Seed "réaliste" pour MongoDB 8.0 : produit des signaux mesurables pour le
+//  harnais tests/mongo/check_findings.py (pas seulement des objets existants).
+//
+//  Usage :
+//    bash /root/work/blitz/drivers/mg-driver.sh seed
+//    # ou, si mongosh est déjà connecté au primaire :
+//    mongosh mongodb://mongo1:27017/admin --file tests/mongo/seed-ALL.js
+//
+//  Propriétés :
+//    * idempotent : seules les collections préfixées mg_seed_* sont recréées ;
+//      les données existantes de blitz_bad_mongo ne sont jamais touchées ;
+//    * profilage activé pendant la charge puis remis à 0 (exigence du lot) ;
+//    * l'index "jamais utilisé" est créé APRÈS la charge : il reste à ops=0 ;
+//    * zero-knowledge : aucune donnée métier, aucun secret, aucun mot de passe
+//      littéral (le mot de passe du user de test est généré à l'exécution).
+//
+//  Le harnais attend un délai minimal entre la création de l'index jamais
+//  utilisé et la collecte ($indexStats.accesses.since doit être "ancien").
+// =============================================================================
+
+const TARGET_DB = "blitz_bad_mongo";
+const target = db.getSiblingDB(TARGET_DB);
+const SEED_COLLECTIONS = [
+  "mg_seed_orders",
+  "mg_seed_redundant",
+  "mg_seed_ttl",
+  "mg_seed_noindex",
+  "mg_seed_wide"
+];
+const DOCS_ORDERS = 20000;
+
+function log(msg) {
+  print("[seed] " + msg);
+}
+
+const startedAt = new Date();
+log("=== mgblitzaudit seed-ALL.js — cible " + TARGET_DB + " ===");
+
+// --- 0. Nettoyage ciblé : uniquement nos collections -----------------------
+// Les collections historiques (orders, etc.) ne sont jamais supprimées.
+for (const name of SEED_COLLECTIONS) {
+  try {
+    target.getCollection(name).drop();
+    log("drop " + name);
+  } catch (e) {
+    log("drop ignoré " + name + " : " + e.message);
+  }
+}
+
+// --- 1. Collection volumineuse à forte cardinalité -------------------------
+// 20 000 documents, cust est quasi unique : le planificateur choisit
+// réellement l'index sur une égalité cust.
+let batch = [];
+for (let i = 0; i < DOCS_ORDERS; i++) {
+  batch.push({
+    cust: "c" + i,
+    status: i % 10,
+    amount: (i * 37) % 100000,
+    region: "r" + (i % 10),
+    // rare=1 uniquement sur un document : requête non indexée à très fort
+    // ratio docsExamined/nreturned quand elle est exécutée.
+    rare: (i === 12345 ? 1 : 0),
+    created_at: new Date(Date.now() - i * 1000)
+  });
+  if (batch.length === 1000) {
+    target.getCollection("mg_seed_orders").insertMany(batch);
+    batch = [];
+  }
+}
+if (batch.length > 0) {
+  target.getCollection("mg_seed_orders").insertMany(batch);
+}
+log("mg_seed_orders : " + DOCS_ORDERS + " documents insérés");
+
+// Index réellement sollicités par la charge ci-dessous.
+target.getCollection("mg_seed_orders").createIndex(
+  { cust: 1 }, { name: "ix_seed_cust" }
+);
+target.getCollection("mg_seed_orders").createIndex(
+  { status: 1, amount: 1 }, { name: "ix_seed_status_amount" }
+);
+
+// --- 2. Index redondant (préfixe strict d'un autre) ------------------------
+const redundantDocs = [];
+for (let i = 0; i < 1000; i++) {
+  redundantDocs.push({ a: i % 100, b: i % 10 });
+}
+target.getCollection("mg_seed_redundant").insertMany(redundantDocs);
+target.getCollection("mg_seed_redundant").createIndex(
+  { a: 1 }, { name: "ix_seed_a" }
+);
+target.getCollection("mg_seed_redundant").createIndex(
+  { a: 1, b: 1 }, { name: "ix_seed_a_b" }
+);
+log("mg_seed_redundant : ix_seed_a est préfixe de ix_seed_a_b");
+
+// --- 3. TTL dédié, volontairement mal configuré ---------------------------
+// TTL sur un champ qui n'est PAS une date + expiration à 1 an : MongoDB
+// ignore un TTL non-date et 1 an est une rétention déraisonnable.
+const ttlDocs = [];
+for (let i = 0; i < 200; i++) {
+  ttlDocs.push({
+    ts: new Date(Date.now() - i * 86400000),
+    not_a_date: "retention-" + i,
+    level: i % 5
+  });
+}
+target.getCollection("mg_seed_ttl").insertMany(ttlDocs);
+target.getCollection("mg_seed_ttl").createIndex(
+  { not_a_date: 1 },
+  { name: "ix_seed_ttl_bad", expireAfterSeconds: 31536000 }
+);
+target.getCollection("mg_seed_ttl").createIndex(
+  { ts: 1 },
+  { name: "ix_seed_ttl_ok", expireAfterSeconds: 2592000 }
+);
+log("mg_seed_ttl : TTL mal configuré (non-date, 365 jours) + TTL correct (30 jours)");
+
+// --- 4. Collection sans aucun index secondaire ----------------------------
+const noIndexDocs = [];
+for (let i = 0; i < 2000; i++) {
+  noIndexDocs.push({
+    unindexed_key: "u" + (i % 50),
+    value: i,
+    created_at: new Date()
+  });
+}
+target.getCollection("mg_seed_noindex").insertMany(noIndexDocs);
+log("mg_seed_noindex : 2000 documents, aucun index secondaire");
+
+// --- 5. Index très large / mal ordonné ------------------------------------
+// 6 champs, commence par un champ à faible cardinalité (status) : mauvais
+// ordre pour la sélectivité et clé très large.
+const wideDocs = [];
+for (let i = 0; i < 1000; i++) {
+  wideDocs.push({
+    status: i % 10,
+    amount: i,
+    cust: "w" + i,
+    region: "r" + (i % 10),
+    created_at: new Date(),
+    payload_prefix: "p" + (i % 100)
+  });
+}
+target.getCollection("mg_seed_wide").insertMany(wideDocs);
+target.getCollection("mg_seed_wide").createIndex(
+  {
+    status: 1,
+    amount: 1,
+    cust: 1,
+    region: 1,
+    created_at: 1,
+    payload_prefix: 1
+  },
+  { name: "ix_seed_wide_bad" }
+);
+log("mg_seed_wide : index 6 champs mal ordonné (status en tête)");
+
+// --- 6. Charge : scans et ratios élevés, profilage puis retour à 0 --------
+// Le profilage est activé UNIQUEMENT pour générer de vraies entrées
+// system.profile, puis remis à 0 à la fin (exigence du lot).
+let profilerReset = false;
+try {
+  target.setProfilingLevel(2);
+  log("profilage activé (niveau 2)");
+
+  // Requêtes servies par ix_seed_cust (égalité sur forte cardinalité).
+  for (let k = 0; k < 240; k++) {
+    const c = "c" + ((k * 97) % DOCS_ORDERS);
+    target.getCollection("mg_seed_orders").find({ cust: c }).limit(3).toArray();
+  }
+
+  // Requêtes servies par ix_seed_status_amount.
+  for (let k = 0; k < 240; k++) {
+    target.getCollection("mg_seed_orders").find({
+      status: k % 10,
+      amount: { $gte: (k * 13) % 5000 }
+    }).limit(20).toArray();
+  }
+
+  // Collection scans fréquents sur un champ non indexé (region).
+  for (let k = 0; k < 150; k++) {
+    target.getCollection("mg_seed_orders")
+      .find({ region: "r" + (k % 10) }).toArray();
+  }
+
+  // Fort ratio docsExamined/nreturned : rare=1 ne matche qu'un document
+  // mais aucun index ne couvre rare.
+  for (let k = 0; k < 60; k++) {
+    target.getCollection("mg_seed_orders").find({ rare: 1 }).toArray();
+  }
+
+  // Scans sur la collection sans index.
+  for (let k = 0; k < 120; k++) {
+    target.getCollection("mg_seed_noindex")
+      .find({ unindexed_key: "u" + (k % 50) }).toArray();
+  }
+
+  target.setProfilingLevel(0);
+  profilerReset = true;
+  log("profilage remis à 0");
+} finally {
+  if (!profilerReset) {
+    try {
+      target.setProfilingLevel(0);
+      log("profilage remis à 0 (finally)");
+    } catch (e) {
+      log("échec remise profilage à 0 : " + e.message);
+    }
+  }
+}
+
+// --- 7. Index jamais utilisé : créé APRÈS la charge ------------------------
+// Aucune requête ne référence never_field. accesses.ops doit rester à 0.
+target.getCollection("mg_seed_orders").createIndex(
+  { never_field: 1 }, { name: "ix_seed_never_used" }
+);
+log("mg_seed_orders : ix_seed_never_used créé après la charge (ops=0)");
+
+// --- 8. Weakness de stabilité : write concern majoritaire absent ----------
+// Défaut explicite w:1 sur le cluster de test (planted weakness STAB-M03).
+try {
+  const rwc = db.adminCommand({
+    setDefaultRWConcern: 1,
+    defaultWriteConcern: { w: 1 },
+    writeConcern: { w: "majority" }
+  });
+  log("defaultRWConcern explicite w:1 (ok=" + rwc.ok + ")");
+} catch (e) {
+  log("setDefaultRWConcern ignoré : " + e.message);
+}
+
+// --- 9. Weakness de sécurité : utilisateur trop privilégié ---------------
+// Mot de passe généré à l'exécution : aucun littéral dans le fichier et
+// aucun secret dans le bundle (mg_security.js ne conserve que le TYPE).
+try {
+  const adminDb = db.getSiblingDB("admin");
+  try {
+    adminDb.dropUser("mg_seed_overprivileged");
+  } catch (e) {
+    // absent : rien à faire
+  }
+  const generatedPwd = "Seed-" + Math.random().toString(36).slice(2) +
+    "-" + Date.now();
+  adminDb.createUser({
+    user: "mg_seed_overprivileged",
+    pwd: generatedPwd,
+    roles: [{ role: "root", db: "admin" }]
+  });
+  log("utilisateur mg_seed_overprivileged créé avec le rôle root");
+} catch (e) {
+  log("création utilisateur ignorée : " + e.message);
+}
+
+const elapsedMs = Date.now() - startedAt.getTime();
+log("=== seed terminé en " + elapsedMs + " ms ===");
+log("attendre >= 120 s avant la collecte pour que $indexStats.accesses.since");
+log("soit considéré comme suffisamment ancien (garde-fou faux positif).");

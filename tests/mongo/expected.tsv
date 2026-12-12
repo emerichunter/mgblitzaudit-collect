@@ -1,0 +1,25 @@
+# expected.tsv — statuts attendus après tests/mongo/seed-ALL.js (MongoDB 8.0)
+# Format : CHECK_ID<TAB>FAMILLE<TAB>STATUT_ATTENDU<TAB>DESCRIPTION
+#
+# STATUT_ATTENDU :
+#   PASS = contrôle attendu concluant sur le fixture (le finding est présent)
+#   NA   = non applicable au fixture, compté ignoré et jamais passé
+#
+# Les contrôles dont la source peut être absente du bundle (profilage remis à
+# 0, cache non saturé) renvoient NA à l'exécution avec leur raison mesurée.
+CHECK_ID	FAMILLE	STATUT_ATTENDU	DESCRIPTION
+PERF-M01	performance	PASS	Index jamais utilisé (mg_seed_orders.ix_seed_never_used, accesses.ops=0)
+PERF-M02	performance	PASS	Index redondant (ix_seed_a préfixe strict de ix_seed_a_b)
+PERF-M03	performance	PASS	Collection scannée sans index (mg_seed_orders / mg_seed_noindex, collectionScans)
+PERF-M04	performance	PASS	Ratio docsExamined/nreturned élevé (system_profile_digest ; NA si profilage remis à 0)
+PERF-M05	performance	PASS	Index TTL mal configuré (mg_seed_ttl, TTL sur champ non-date à 365 jours)
+PERF-M06	performance	PASS	Cache WiredTiger saturé (NA si usage < 80 % sur ce fixture)
+PERF-M07	performance	PASS	Fenêtre d'oplog trop courte (990 Mo / < 24 h)
+PERF-M08	performance	PASS	Index très large et mal ordonné (mg_seed_wide, 6 champs, status en tête)
+PERF-M09	performance	PASS	Collection utilisateur sans index secondaire (mg_seed_noindex)
+STAB-M01	stability	NA	Profilage laissé actif — NA : le seed le remet à 0 (item 5 du lot)
+STAB-M02	stability	NA	Secondaire en retard — NA : replica set sain, aucun retard planté
+STAB-M03	stability	PASS	Write concern majoritaire absent (defaultWriteConcern explicite w:1)
+SEC-M01	security	PASS	Authentification désactivée (replica set sans keyfile)
+SEC-M02	security	PASS	Utilisateur trop privilégié (mg_seed_overprivileged, rôle root)
+SEC-M03	security	PASS	TLS désactivé (net.tls non configuré)
