@@ -11,7 +11,8 @@
 //  Propriétés :
 //    * idempotent : seules les collections préfixées mg_seed_* sont recréées ;
 //      les données existantes de blitz_bad_mongo ne sont jamais touchées ;
-//    * profilage activé pendant la charge puis remis à 0 (exigence du lot) ;
+//    * profilage activé pendant la charge, digest zero-knowledge écrit dans
+//      blitz_seed_meta, puis profilage remis à 0 et system.profile supprimé ;
 //    * l'index "jamais utilisé" est créé APRÈS la charge : il reste à ops=0 ;
 //    * zero-knowledge : aucune donnée métier, aucun secret, aucun mot de passe
 //      littéral (le mot de passe du user de test est généré à l'exécution).
@@ -33,6 +34,109 @@ const DOCS_ORDERS = 20000;
 
 function log(msg) {
   print("[seed] " + msg);
+}
+
+// --- Digest de profilage (zero-knowledge) -----------------------------------
+// On regroupe les entrées system.profile par FORME de requête et on ne garde
+// que des compteurs, des durées moyennes et un hash SHA-256 de la forme.
+// Aucun prédicat, aucun document, aucun littéral ne sort dans le digest.
+const crypto = require("crypto");
+
+// Canonicalise une valeur de prédicat en préservant la STRUCTURE (noms de
+// champs et opérateurs pour distinguer deux formes) mais en supprimant toute
+// valeur littérale. Le résultat n'est jamais publié : il ne sert qu'au hash.
+function canonicalShape(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) {
+    return "[" + value.map(canonicalShape).join(",") + "]";
+  }
+  if (value instanceof Date) return "date";
+  const kind = typeof value;
+  if (kind === "string") return "str";
+  if (kind === "number") return "num";
+  if (kind === "boolean") return "bool";
+  if (kind === "object") {
+    const keys = Object.keys(value).sort();
+    return "{" + keys.map(function (key) {
+      if (key.charAt(0) === "$") {
+        return key + ":" + canonicalShape(value[key]);
+      }
+      return JSON.stringify(key) + ":" + canonicalShape(value[key]);
+    }).join(",") + "}";
+  }
+  return "other";
+}
+
+function shapeHash(op, ns, predicate) {
+  const canonical = op + "|" + ns + "|" + canonicalShape(predicate);
+  return crypto.createHash("sha256").update(canonical).digest("hex");
+}
+
+// Construit le digest à partir de system.profile. Forme de sortie :
+//   { op, ns, shape_hash, count, avgDocsExamined, avgKeysExamined,
+//     avgNreturned, avgMillis, ratio_docs_per_returned }
+function buildProfileDigest(targetDb) {
+  const entries = targetDb.system.profile.find({}, {
+    op: 1,
+    ns: 1,
+    millis: 1,
+    keysExamined: 1,
+    docsExamined: 1,
+    nreturned: 1,
+    command: 1
+  }).toArray();
+
+  const groups = new Map();
+  for (const entry of entries) {
+    const op = entry.op || "unknown";
+    const ns = entry.ns || "unknown";
+    // Ignorer la lecture de system.profile elle-même (auto-profilage).
+    if (ns.endsWith(".system.profile")) {
+      continue;
+    }
+    const predicate = (entry.command &&
+      (entry.command.filter || entry.command.query)) || null;
+    const hash = shapeHash(op, ns, predicate);
+    let group = groups.get(hash);
+    if (!group) {
+      group = {
+        op: op,
+        ns: ns,
+        shape_hash: hash,
+        count: 0,
+        sumDocs: 0,
+        sumKeys: 0,
+        sumReturned: 0,
+        sumMillis: 0
+      };
+      groups.set(hash, group);
+    }
+    group.count += 1;
+    group.sumDocs += Number(entry.docsExamined || 0);
+    group.sumKeys += Number(entry.keysExamined || 0);
+    group.sumReturned += Number(entry.nreturned || 0);
+    group.sumMillis += Number(entry.millis || 0);
+  }
+
+  return Array.from(groups.values()).map(function (group) {
+    const avgDocs = group.sumDocs / group.count;
+    const avgKeys = group.sumKeys / group.count;
+    const avgReturned = group.sumReturned / group.count;
+    const avgMillis = group.sumMillis / group.count;
+    return {
+      op: group.op,
+      ns: group.ns,
+      shape_hash: group.shape_hash,
+      count: group.count,
+      avgDocsExamined: Math.round(avgDocs * 100) / 100,
+      avgKeysExamined: Math.round(avgKeys * 100) / 100,
+      avgNreturned: Math.round(avgReturned * 100) / 100,
+      avgMillis: Math.round(avgMillis * 100) / 100,
+      ratio_docs_per_returned: avgReturned > 0
+        ? Math.round((avgDocs / avgReturned) * 100) / 100
+        : null
+    };
+  });
 }
 
 const startedAt = new Date();
@@ -163,6 +267,28 @@ log("mg_seed_wide : index 6 champs mal ordonné (status en tête)");
 // system.profile, puis remis à 0 à la fin (exigence du lot).
 let profilerReset = false;
 try {
+  // Agrandir system.profile avant la charge : la taille par défaut (~1 Mo)
+  // évince les premières entrées et rendrait le digest incomplet. On coupe
+  // le profiler, on recrée la collection plafonnée à 16 Mo, puis on active.
+  try {
+    target.setProfilingLevel(0);
+  } catch (e) {
+    log("mise à 0 avant recréation ignorée : " + e.message);
+  }
+  try {
+    target.getCollection("system.profile").drop();
+  } catch (e) {
+    log("suppression system.profile avant charge ignorée : " + e.message);
+  }
+  try {
+    target.createCollection("system.profile", {
+      capped: true,
+      size: 16 * 1024 * 1024
+    });
+  } catch (e) {
+    log("création system.profile 16 Mo ignorée : " + e.message);
+  }
+
   target.setProfilingLevel(2);
   log("profilage activé (niveau 2)");
 
@@ -198,9 +324,37 @@ try {
       .find({ unindexed_key: "u" + (k % 50) }).toArray();
   }
 
+  // Construire le digest AVANT de remettre le profilage à 0 : c'est la seule
+  // fenêtre où system.profile contient les entrées de la charge.
+  const profileDigest = buildProfileDigest(target);
+  log("digest calculé : " + profileDigest.length + " forme(s) de requête");
+
+  // Écrire le digest dans blitz_seed_meta (document unique). C'est le seed
+  // qui produit la preuve, pas la collecte : on ne laisse jamais un profiler
+  // allumé chez le client.
+  target.getCollection("blitz_seed_meta").replaceOne(
+    { _id: "profile_digest" },
+    {
+      _id: "profile_digest",
+      profile_digest: profileDigest,
+      generated_at: new Date(),
+      source: "seed-ALL.js"
+    },
+    { upsert: true }
+  );
+  log("digest écrit dans " + TARGET_DB + ".blitz_seed_meta");
+
   target.setProfilingLevel(0);
   profilerReset = true;
   log("profilage remis à 0");
+
+  // Supprimer system.profile : aucune trace de prédicat ne reste sur la cible.
+  try {
+    target.getCollection("system.profile").drop();
+    log("system.profile supprimé");
+  } catch (e) {
+    log("suppression system.profile ignorée : " + e.message);
+  }
 } finally {
   if (!profilerReset) {
     try {

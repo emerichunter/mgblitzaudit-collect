@@ -495,6 +495,87 @@ for dbname in "${DATABASES[@]}"; do
     _warn "  stat_db_${dbname}.json — erreur lors de la collecte"
   fi
   rm -f "$STAT_JS"
+
+  # Digest de profilage produit par le seed (lecture seule de blitz_seed_meta).
+  # Le collecteur ne lit jamais system.profile : la preuve a été calculée et
+  # stockée par le seed, puis le profiler a été remis à 0 côté client.
+  SEED_DIGEST_JS="$(mktemp --suffix=.js)"
+  cat > "$SEED_DIGEST_JS" <<'JSEOF'
+const targetDb = db.getSiblingDB("__DBNAME__");
+let payload;
+try {
+  const infos = targetDb.getCollectionInfos({ name: "blitz_seed_meta" });
+  if (!infos || infos.length === 0) {
+    payload = {
+      _present: false,
+      _reason: "collection blitz_seed_meta absente (seed non joué ?)"
+    };
+  } else {
+    const doc = targetDb.getCollection("blitz_seed_meta").findOne(
+      { _id: "profile_digest" },
+      { _id: 0, profile_digest: 1 }
+    );
+    if (!doc || !Array.isArray(doc.profile_digest)) {
+      payload = {
+        _present: false,
+        _reason: "champ profile_digest absent de blitz_seed_meta"
+      };
+    } else {
+      payload = doc.profile_digest;
+    }
+  }
+} catch (e) {
+  // Message fixe : ne jamais laisser fuiter une chaîne de connexion ou un
+  // détail sensible dans le bundle.
+  payload = {
+    _present: false,
+    _reason: "lecture de blitz_seed_meta impossible (droits ou erreur)"
+  };
+}
+print(JSON.stringify(payload));
+JSEOF
+  SEED_DIGEST_FILE="$(mktemp)"
+  if sed "s/__DBNAME__/${dbname}/g" "$SEED_DIGEST_JS" > "${SEED_DIGEST_JS}.db" \
+     && run_mongosh "${SEED_DIGEST_JS}.db" > "$SEED_DIGEST_FILE" 2>/dev/null; then
+    python3 - "$OUTPUT_DIR/stat_db_${dbname}.json" "$SEED_DIGEST_FILE" <<'PY'
+import json
+import sys
+
+stat_path, digest_path = sys.argv[1], sys.argv[2]
+try:
+    with open(stat_path, encoding="utf-8-sig") as handle:
+        stat = json.load(handle)
+except (OSError, ValueError):
+    sys.exit(0)
+try:
+    with open(digest_path, encoding="utf-8-sig") as handle:
+        digest = json.load(handle)
+except (OSError, ValueError):
+    digest = {"_present": False, "_reason": "digest du seed illisible"}
+stat["seed_profile_digest"] = digest
+with open(stat_path, "w", encoding="utf-8") as handle:
+    json.dump(stat, handle, indent=2)
+PY
+  else
+    python3 - "$OUTPUT_DIR/stat_db_${dbname}.json" <<'PY'
+import json
+import sys
+
+stat_path = sys.argv[1]
+try:
+    with open(stat_path, encoding="utf-8-sig") as handle:
+        stat = json.load(handle)
+except (OSError, ValueError):
+    sys.exit(0)
+stat["seed_profile_digest"] = {
+    "_present": False,
+    "_reason": "lecture de blitz_seed_meta impossible"
+}
+with open(stat_path, "w", encoding="utf-8") as handle:
+    json.dump(stat, handle, indent=2)
+PY
+  fi
+  rm -f "$SEED_DIGEST_JS" "${SEED_DIGEST_JS}.db" "$SEED_DIGEST_FILE"
 done
 
 # ---------------------------------------------------------------------------

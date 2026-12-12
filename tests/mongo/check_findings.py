@@ -201,6 +201,7 @@ def check_perf_m01(bundle):
 def check_perf_m02(bundle):
     """PERF-M02 : index redondant (clé préfixe strict d'une autre)."""
     hits = []
+    inspected = 0
     for db, data in catalog_entries(bundle):
         for coll in data.get("collections", []) or []:
             if not isinstance(coll, dict):
@@ -211,6 +212,7 @@ def check_perf_m02(bundle):
                 and isinstance(idx.get("key"), dict)
                 and idx.get("name") != "_id_"
             ]
+            inspected += len(indexes)
             for short in indexes:
                 short_key = list(short["key"].items())
                 for long in indexes:
@@ -224,7 +226,10 @@ def check_perf_m02(bundle):
                         )
     if hits:
         return True, "; ".join(hits[:3])
-    return False, "aucun index préfixe strict d'un autre index"
+    return False, (
+        f"{inspected} index secondaire(s) inspecté(s), "
+        "aucun préfixe strict d'un autre index"
+    )
 
 
 def check_perf_m03(bundle):
@@ -251,25 +256,33 @@ def check_perf_m03(bundle):
 
 
 def check_perf_m04(bundle):
-    """PERF-M04 : ratio docsExamined/nreturned élevé (system_profile_digest)."""
+    """PERF-M04 : ratio docsExamined/nreturned élevé (seed_profile_digest).
+
+    Le digest est produit par le seed (jamais par la collecte) : le profiler
+    est remis à 0 après calcul, donc system.profile est vide au moment de la
+    collecte. On lit les moyennes par forme de requête.
+    """
     seen_digest = False
     reason = "digest absent"
     best = None
+    observed_max = None
     for _db, data in stat_entries(bundle):
-        digest = data.get("system_profile_digest")
+        digest = data.get("seed_profile_digest")
         if isinstance(digest, list):
             seen_digest = True
             for entry in digest:
                 if not isinstance(entry, dict):
                     continue
-                examined = as_int(entry.get("docsExamined"))
-                returned = as_int(entry.get("nreturned"))
+                examined = as_int(entry.get("avgDocsExamined"))
+                returned = as_int(entry.get("avgNreturned"))
                 if examined is None or returned is None or returned <= 0:
                     continue
                 ratio = examined / returned
+                candidate = (ratio, examined, returned, entry.get("ns"))
+                if observed_max is None or candidate[0] > observed_max[0]:
+                    observed_max = candidate
                 if ratio < HIGH_RATIO_MIN_BRATIO or examined < HIGH_RATIO_MIN_DOCS:
                     continue
-                candidate = (ratio, examined, returned, entry.get("ns"))
                 if best is None or candidate[0] > best[0]:
                     best = candidate
         elif isinstance(digest, dict) and digest.get("_present") is False:
@@ -277,20 +290,26 @@ def check_perf_m04(bundle):
     if best is not None:
         ratio, examined, returned, namespace = best
         return True, (
-            f"{namespace} : docsExamined={examined}, nreturned={returned}, "
-            f"ratio={ratio:.0f}"
+            f"{namespace} : avgDocsExamined={examined}, "
+            f"avgNreturned={returned}, ratio={ratio:.0f}"
         )
     if seen_digest:
-        return False, (
-            f"aucune requête avec ratio >= {HIGH_RATIO_MIN_BRATIO} "
-            f"et docsExamined >= {HIGH_RATIO_MIN_DOCS}"
-        )
-    return None, f"system_profile_digest inerte/absent ({reason})"
+        if observed_max is not None:
+            ratio, examined, returned, namespace = observed_max
+            return False, (
+                f"ratio observé max={ratio:.1f} ({namespace} : "
+                f"avgDocsExamined={examined}, avgNreturned={returned}) "
+                f"< seuil {HIGH_RATIO_MIN_BRATIO} ou "
+                f"docsExamined < {HIGH_RATIO_MIN_DOCS}"
+            )
+        return False, "aucune entrée de digest exploitable (docsExamined/nreturned)"
+    return None, f"seed_profile_digest inerte/absent ({reason})"
 
 
 def check_perf_m05(bundle):
     """PERF-M05 : index TTL présent mais mal configuré (ou absent)."""
     bad = []
+    ttl_values = []
     ttl_present = False
     for db, data in catalog_entries(bundle):
         for coll in data.get("collections", []) or []:
@@ -303,6 +322,7 @@ def check_perf_m05(bundle):
                 if expire is None:
                     continue
                 ttl_present = True
+                ttl_values.append(expire)
                 if expire <= 0 or expire > MAX_TTL_SECONDS:
                     bad.append(
                         f"{db}.{coll.get('name')}.{idx.get('name')} : "
@@ -311,7 +331,10 @@ def check_perf_m05(bundle):
     if bad:
         return True, "; ".join(bad[:3])
     if ttl_present:
-        return False, "index TTL présents mais aucun mal configuré"
+        return False, (
+            f"index TTL présents (expireAfterSeconds observés={ttl_values[:5]}) "
+            "mais aucun mal configuré"
+        )
     return False, "aucun index TTL trouvé (rétention non bornée)"
 
 
@@ -367,16 +390,27 @@ def check_perf_m07(bundle):
 
 
 def check_stab_m01(bundle):
-    """STAB-M01 : profilage laissé actif en production (was > 0)."""
-    active = []
+    """STAB-M01 : profilage remis à 0 au moment de la collecte.
+
+    Postcondition du digest produit par le seed : la preuve est calculée puis
+    le profiler est coupé. Un PASS réel exige was=0 sur toutes les bases
+    lisibles ; un was>0 est un FAIL (valeur observée affichée).
+    """
+    observed = []
     for db, data in stat_entries(bundle):
         status = data.get("profiling_status") or {}
         was = as_int(status.get("was"))
-        if was is not None and was > 0:
-            active.append(f"{db} was={was}")
+        if was is None:
+            continue
+        observed.append((db, was))
+    if not observed:
+        return None, "profiling_status illisible/absent dans le bundle"
+    active = [(db, was) for db, was in observed if was > 0]
     if active:
-        return True, "; ".join(active[:3])
-    return False, "profilage désactivé sur toutes les bases"
+        detail = ", ".join(f"{db} was={was}" for db, was in active[:3])
+        return False, f"profilage encore actif : {detail}"
+    detail = ", ".join(f"{db} was={was}" for db, was in observed[:3])
+    return True, f"profilage à 0 : {detail}"
 
 
 def check_stab_m02(bundle):
@@ -494,6 +528,7 @@ def check_sec_m03(bundle):
 def check_perf_m08(bundle):
     """PERF-M08 : index à clé très large (>= 5 champs)."""
     hits = []
+    max_fields = 0
     for db, data in catalog_entries(bundle):
         for coll in data.get("collections", []) or []:
             if not isinstance(coll, dict):
@@ -502,19 +537,26 @@ def check_perf_m08(bundle):
                 if not isinstance(idx, dict):
                     continue
                 key = idx.get("key")
-                if isinstance(key, dict) and len(key) >= WIDE_INDEX_FIELDS:
+                if not isinstance(key, dict):
+                    continue
+                max_fields = max(max_fields, len(key))
+                if len(key) >= WIDE_INDEX_FIELDS:
                     hits.append(
                         f"{db}.{coll.get('name')}.{idx.get('name')} "
                         f"({len(key)} champs)"
                     )
     if hits:
         return True, "; ".join(hits[:3])
-    return False, f"aucun index de {WIDE_INDEX_FIELDS} champs ou plus"
+    return False, (
+        f"index le plus large observé={max_fields} champ(s) "
+        f"(< seuil {WIDE_INDEX_FIELDS})"
+    )
 
 
 def check_perf_m09(bundle):
     """PERF-M09 : collection utilisateur sans index secondaire."""
     hits = []
+    inspected = 0
     for db, data in catalog_entries(bundle):
         if db == "admin":
             continue
@@ -524,6 +566,7 @@ def check_perf_m09(bundle):
             name = coll.get("name") or ""
             if name.startswith("system."):
                 continue
+            inspected += 1
             secondary = [
                 idx for idx in (coll.get("indexes") or [])
                 if isinstance(idx, dict) and idx.get("name") != "_id_"
@@ -532,7 +575,10 @@ def check_perf_m09(bundle):
                 hits.append(f"{db}.{name}")
     if hits:
         return True, "; ".join(hits[:3])
-    return False, "toutes les collections utilisateur ont un index secondaire"
+    return False, (
+        f"{inspected} collection(s) utilisateur inspectée(s), "
+        "toutes ont un index secondaire"
+    )
 
 
 CHECKS = {
