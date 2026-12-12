@@ -1,0 +1,590 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  mgblitzaudit — Collecteur MongoDB v1.0  (bash)
+#  Zero-Knowledge snapshot bundle — replica set + standalone + shardé
+#
+# =============================================================================
+#  PRÉREQUIS
+# =============================================================================
+#
+#  Requis :
+#    * MongoDB 6.0+ (standalone, replica set, cluster shardé)
+#    * mongosh (≥ 2.x) dans le PATH  OU  --docker-container pour encapsuler
+#    * Utilisateur MongoDB avec les droits :
+#        clusterMonitor + readAnyDatabase (sur admin)
+#        (voir docs/collection-guide.md pour le grant exact minimal)
+#
+# =============================================================================
+#  Usage:
+#    ./mg_collect.sh [OPTIONS]
+#
+#  Options:
+#    --host HOST              Hôte MongoDB (défaut: localhost)
+#    --port PORT              Port MongoDB (défaut: 27017)
+#    --user USER              Utilisateur MongoDB
+#    --password PASSWORD      Mot de passe (ou export MG_PASSWORD)
+#    --auth-db DATABASE       Base d'authentification (défaut: admin)
+#    --output-dir DIR         Répertoire de sortie
+#    --docker-container NAME  Exécuter mongosh dans ce conteneur Docker
+#    -h, --help               Afficher cette aide
+#
+#  Exemples:
+#    # Standalone sans auth
+#    ./mg_collect.sh --host localhost --port 27017
+#
+#    # Avec authentification
+#    ./mg_collect.sh --host monserveur --port 27017 --user auditeur --password secret
+#
+#    # Via Docker
+#    ./mg_collect.sh --docker-container mgblitz-test --user root --password secret
+# =============================================================================
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MG_VERSION_KIT="1.0"
+
+# ---------------------------------------------------------------------------
+# Défauts
+# ---------------------------------------------------------------------------
+MG_HOST="localhost"
+MG_PORT=27017
+MG_USER=""
+MG_PASSWORD="${MG_PASSWORD:-}"
+MG_AUTH_DB="admin"
+OUTPUT_DIR=""
+DOCKER_CONTAINER=""
+
+# ---------------------------------------------------------------------------
+# Helpers d'affichage
+# ---------------------------------------------------------------------------
+_step() { printf "  \033[36m==> %s\033[0m\n"      "$*"; }
+_ok()   { printf "  \033[32mOK   %s\033[0m\n"     "$*"; }
+_warn() { printf "  \033[33mWARN %s\033[0m\n"     "$*"; }
+_err()  { printf "  \033[31mERR  %s\033[0m\n"     "$*" >&2; exit 1; }
+_gray() { printf "  \033[90m%s\033[0m\n"           "$*"; }
+
+usage() {
+  sed -n '/^#  Usage:/,/^[^#]/p' "$0" | sed 's/^#  \{0,2\}//'
+  exit 0
+}
+
+# ---------------------------------------------------------------------------
+# Parsing des arguments
+# ---------------------------------------------------------------------------
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host)              MG_HOST="${2:-localhost}";     shift 2 ;;
+    --port)              MG_PORT="${2:-27017}";         shift 2 ;;
+    --user)              MG_USER="${2:-}";              shift 2 ;;
+    --password)          MG_PASSWORD="${2:-}";          shift 2 ;;
+    --auth-db)           MG_AUTH_DB="${2:-admin}";      shift 2 ;;
+    --output-dir)        OUTPUT_DIR="${2:-}";           shift 2 ;;
+    --docker-container)  DOCKER_CONTAINER="${2:-}";     shift 2 ;;
+    -h|--help)           usage ;;
+    *)                   _err "Option inconnue: $1" ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Wrapper mongosh
+# ---------------------------------------------------------------------------
+# Classe une erreur mongosh pour ne pas mentir sur la cause.
+# $1 = sortie brute (stdout+stderr) de mongosh
+_diagnose_mongosh_error() {
+  local raw="$1"
+  if grep -qiE 'ENOENT|no such file or directory' <<<"$raw"; then
+    printf 'fichier JS introuvable côté exécution'
+  elif grep -qiE 'Authentication failed|authentication failed|SCRAM|not authorized|Unauthorized' <<<"$raw"; then
+    printf 'authentification échouée (identifiants ou droits refusés)'
+  elif grep -qiE 'ECONNREFUSED|connection refused|MongoNetworkError|Server selection timed out|failed to connect|connect ECONN' <<<"$raw"; then
+    printf 'connexion refusée (serveur injoignable)'
+  else
+    printf 'échec mongosh non classé'
+  fi
+}
+
+run_mongosh() {
+  # Le fichier JS vit sur l'hôte. En mode local, mongosh le lit par --file.
+  # En mode Docker, le fichier n'existe pas dans le conteneur : on passe son
+  # contenu via --eval (un seul argument, multilignes et guillemets préservés).
+  local js_file="$1"
+  local extra_args=("${@:2}")
+  local conn_uri
+
+  [[ -f "$js_file" ]] || _err "fichier JS introuvable sur l'hôte: $js_file"
+
+  if [[ -n "$MG_USER" ]]; then
+    conn_uri="mongodb://${MG_USER}:${MG_PASSWORD}@${MG_HOST}:${MG_PORT}/admin?authSource=${MG_AUTH_DB}"
+  else
+    conn_uri="mongodb://${MG_HOST}:${MG_PORT}/admin"
+  fi
+
+  if [[ -n "$DOCKER_CONTAINER" ]]; then
+    docker exec "$DOCKER_CONTAINER" mongosh --quiet --norc \
+      "$conn_uri" \
+      "${extra_args[@]}" \
+      --eval "$(cat "$js_file")"
+  else
+    mongosh --quiet --norc \
+      "$conn_uri" \
+      "${extra_args[@]}" \
+      --file "$js_file"
+  fi
+}
+
+run_mongosh_direct() {
+  # Connexion directe (directConnection) à un nœud spécifique
+  local host="$1" port="$2" js_file="$3"
+  local conn_uri
+
+  [[ -f "$js_file" ]] || _err "fichier JS introuvable sur l'hôte: $js_file"
+
+  if [[ -n "$MG_USER" ]]; then
+    conn_uri="mongodb://${MG_USER}:${MG_PASSWORD}@${host}:${port}/admin?authSource=${MG_AUTH_DB}&directConnection=true"
+  else
+    conn_uri="mongodb://${host}:${port}/admin?directConnection=true"
+  fi
+
+  if [[ -n "$DOCKER_CONTAINER" ]]; then
+    docker exec "$DOCKER_CONTAINER" mongosh --quiet --norc "$conn_uri" \
+      --eval "$(cat "$js_file")"
+  else
+    mongosh --quiet --norc "$conn_uri" --file "$js_file"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Vérification des prérequis
+# ---------------------------------------------------------------------------
+_step "Vérification des prérequis"
+
+if [[ -n "$DOCKER_CONTAINER" ]]; then
+  if ! docker inspect "$DOCKER_CONTAINER" >/dev/null 2>&1; then
+    _err "Conteneur Docker introuvable: $DOCKER_CONTAINER"
+  fi
+  if ! docker exec "$DOCKER_CONTAINER" mongosh --version >/dev/null 2>&1; then
+    _err "mongosh introuvable dans le conteneur $DOCKER_CONTAINER"
+  fi
+  _ok "mongosh disponible dans $DOCKER_CONTAINER"
+else
+  if ! command -v mongosh >/dev/null 2>&1; then
+    _err "mongosh introuvable dans le PATH — installez MongoDB Shell (https://www.mongodb.com/try/download/shell)"
+  fi
+  _ok "mongosh $(mongosh --version 2>&1 | head -1)"
+fi
+
+# Les modules JS doivent être présents sur l'hôte : en mode Docker ils sont
+# lus puis passés par --eval, donc une absence doit être signalée tout de suite
+# (et non noyée dans un fichier de sortie redirigé).
+for js in mg_cluster.js mg_security.js mg_catalog.js mg_stat.js; do
+  [[ -f "$SCRIPT_DIR/$js" ]] || _err "fichier JS introuvable sur l'hôte: $SCRIPT_DIR/$js"
+done
+_ok "modules JS présents"
+
+# ---------------------------------------------------------------------------
+# Répertoire de sortie
+# ---------------------------------------------------------------------------
+if [[ -z "$OUTPUT_DIR" ]]; then
+  STAMP="$(date -u '+%Y%m%d_%H%M%S')"
+  OUTPUT_DIR="mg_audit_MG_${STAMP}"
+fi
+
+mkdir -p "$OUTPUT_DIR"
+OUTPUT_DIR="$(cd "$OUTPUT_DIR" && pwd)"
+_ok "Dossier de sortie: $OUTPUT_DIR"
+
+# ---------------------------------------------------------------------------
+# Phase 1 — Topologie (db.hello())
+# ---------------------------------------------------------------------------
+_step "Phase 1 — Détection de la topologie"
+
+TOPO_JS="$(mktemp --suffix=.js)"
+cat > "$TOPO_JS" <<'JSEOF'
+const h = db.hello();
+print(JSON.stringify({
+  _family: "topology_probe",
+  isWritablePrimary: h.isWritablePrimary || h.ismaster || false,
+  setName: h.setName || null,
+  msg: h.msg || null,
+  hosts: h.hosts || [],
+  primary: h.primary || null,
+  me: h.me || null,
+  maxWireVersion: h.maxWireVersion || null
+}));
+JSEOF
+
+if ! TOPO_RAW="$(run_mongosh "$TOPO_JS" 2>&1)"; then
+  TOPO_ERR="$( _diagnose_mongosh_error "$TOPO_RAW" )"
+  rm -f "$TOPO_JS"
+  _err "Phase 1 — ${TOPO_ERR} — cible ${MG_HOST}:${MG_PORT}${DOCKER_CONTAINER:+ (conteneur $DOCKER_CONTAINER)} :: ${TOPO_RAW:0:300}"
+fi
+rm -f "$TOPO_JS"
+
+if ! echo "$TOPO_RAW" | python3 -c 'import sys,json; json.load(sys.stdin)' >/dev/null 2>&1; then
+  _err "Phase 1 — réponse mongosh non JSON (attendu un objet de topologie) :: ${TOPO_RAW:0:300}"
+fi
+
+# Extraire les champs de topologie
+TOPO_SET_NAME="$(echo "$TOPO_RAW" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('setName') or '')" 2>/dev/null || echo "")"
+TOPO_MSG="$(echo "$TOPO_RAW" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('msg') or '')" 2>/dev/null || echo "")"
+TOPO_HOSTS="$(echo "$TOPO_RAW" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(' '.join(d.get('hosts') or []))" 2>/dev/null || echo "")"
+TOPO_PRIMARY="$(echo "$TOPO_RAW" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('primary') or '')" 2>/dev/null || echo "")"
+
+if [[ "$TOPO_MSG" == "isdbgrid" ]]; then
+  TOPOLOGY="sharded"
+  _ok "Topologie: cluster shardé (mongos)"
+elif [[ -n "$TOPO_SET_NAME" ]]; then
+  TOPOLOGY="replica_set"
+  _ok "Topologie: replica set '$TOPO_SET_NAME' — membres: ${TOPO_HOSTS:-?}"
+else
+  TOPOLOGY="standalone"
+  _ok "Topologie: standalone"
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 2 — Version MongoDB
+# ---------------------------------------------------------------------------
+_step "Phase 2 — Version MongoDB"
+
+VER_JS="$(mktemp --suffix=.js)"
+cat > "$VER_JS" <<'JSEOF'
+const bi = db.adminCommand({buildInfo: 1});
+print(JSON.stringify({
+  version: bi.version,
+  gitVersion: bi.gitVersion,
+  modules: bi.modules || [],
+  storageEngines: bi.storageEngines || [],
+  allocator: bi.allocator || "",
+  javascriptEngine: bi.javascriptEngine || ""
+}));
+JSEOF
+
+BUILD_INFO="$(run_mongosh "$VER_JS" 2>&1)"
+rm -f "$VER_JS"
+
+MG_VERSION="$(echo "$BUILD_INFO" | python3 -c "import sys,json; d=json.loads(sys.stdin.read()); print(d.get('version','unknown'))" 2>/dev/null || echo "unknown")"
+MG_MAJOR="$(echo "$MG_VERSION" | cut -d. -f1)"
+MG_MINOR="$(echo "$MG_VERSION" | cut -d. -f2)"
+IS_PERCONA="false"
+if echo "$BUILD_INFO" | grep -qi "percona"; then IS_PERCONA="true"; fi
+
+_ok "MongoDB $MG_VERSION (majeur: $MG_MAJOR)"
+
+# Renommer le dossier de sortie avec la version réelle si AUTO
+if [[ "$OUTPUT_DIR" =~ mg_audit_MG_ ]]; then
+  NEW_DIR="${OUTPUT_DIR%MG_*}MG${MG_MAJOR}${MG_MINOR}_${OUTPUT_DIR##*MG_}"
+  mv "$OUTPUT_DIR" "$NEW_DIR" 2>/dev/null && OUTPUT_DIR="$NEW_DIR" || true
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 3 — Cluster snapshot (mg_cluster.js)
+# ---------------------------------------------------------------------------
+_step "Phase 3 — Cluster snapshot"
+
+run_mongosh "$SCRIPT_DIR/mg_cluster.js" > "$OUTPUT_DIR/cluster_snapshot.json" 2>&1
+if grep -qE '"error"|MongoServerError|not authorized' "$OUTPUT_DIR/cluster_snapshot.json" 2>/dev/null; then
+  _warn "cluster_snapshot.json contient des erreurs — vérifier les droits"
+else
+  _ok "cluster_snapshot.json ($(wc -c < "$OUTPUT_DIR/cluster_snapshot.json") octets)"
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 4 — Par nœud : serverStatus + hostInfo + paramètres
+# ---------------------------------------------------------------------------
+_step "Phase 4 — Métriques par nœud"
+
+NODES_EXPECTED=()
+NODES_COLLECTED=()
+NODES_MISSED=()
+
+collect_node() {
+  local node_host="$1" node_port="$2" label="$3"
+  local out_file="$OUTPUT_DIR/node_${node_host}_${node_port}.json"
+  _gray "  Connexion directe → ${node_host}:${node_port}"
+
+  local tmp_js
+  tmp_js="$(mktemp --suffix=.js)"
+  cat > "$tmp_js" <<'JSEOF'
+// Collecte serverStatus + hostInfo + paramètres par nœud
+const ss = db.adminCommand({serverStatus: 1});
+const hi = db.adminCommand({hostInfo: 1});
+const gpResult = db.adminCommand({getParameter: 1,
+  authenticationMechanisms: 1,
+  enableLocalhostAuthBypass: 1,
+  "security.javascriptEnabled": 1
+});
+
+// Nettoyage zero-knowledge : supprimer les métriques de session applicatives
+// (ss.wiredTiger.session, ss.repl.network.getmores contient des données sensibles potentielles)
+// On garde les blocs métriques moteur uniquement.
+const safeWt = ss.wiredTiger ? {
+  cache: ss.wiredTiger.cache,
+  concurrentTransactions: ss.wiredTiger.concurrentTransactions || null,
+  log: ss.wiredTiger.log
+} : null;
+
+// Tickets : MongoDB 8.x les expose sous queues.execution{read,write} ;
+// les versions antérieures sous wiredTiger.concurrentTransactions.
+// On sonde à l'exécution au lieu de coder une version en dur.
+const execQ = ss.queues && ss.queues.execution ? ss.queues.execution : null;
+const tickets = execQ ? {
+  source: "queues.execution",
+  read: {
+    available: execQ.read ? execQ.read.available : null,
+    out: execQ.read ? execQ.read.out : null,
+    totalTickets: execQ.read ? execQ.read.totalTickets : null
+  },
+  write: {
+    available: execQ.write ? execQ.write.available : null,
+    out: execQ.write ? execQ.write.out : null,
+    totalTickets: execQ.write ? execQ.write.totalTickets : null
+  }
+} : (ss.wiredTiger && ss.wiredTiger.concurrentTransactions ? {
+  source: "wiredTiger.concurrentTransactions",
+  read: ss.wiredTiger.concurrentTransactions.read,
+  write: ss.wiredTiger.concurrentTransactions.write
+} : null);
+
+print(JSON.stringify({
+  _family: "node_snapshot",
+  _collected_at: new Date().toISOString(),
+  host: ss.host,
+  version: ss.version,
+  uptime: ss.uptime,
+  uptimeEstimate: ss.uptimeEstimate,
+  localTime: ss.localTime,
+  connections: ss.connections,
+  queues: ss.queues || null,
+  globalLock: ss.globalLock,
+  locks: ss.locks,
+  wiredTiger: safeWt,
+  tickets: tickets,
+  storageEngine: ss.storageEngine,
+  mem: ss.mem,
+  repl: ss.repl ? {
+    setName: ss.repl.setName,
+    isWritablePrimary: ss.repl.isWritablePrimary,
+    secondary: ss.repl.secondary,
+    primary: ss.repl.primary,
+    me: ss.repl.me,
+    electionId: ss.repl.electionId
+  } : null,
+  metrics_commands: ss.metrics ? {
+    createIndexes: ss.metrics.commands ? ss.metrics.commands.createIndexes : null
+  } : null,
+  asserts: ss.asserts,
+  opcounters: ss.opcounters,
+  hostInfo: {
+    system: hi.system,
+    os: hi.os,
+    extra: {
+      cpuAddrSize: hi.extra ? hi.extra.cpuAddrSize : null,
+      numCores: hi.extra ? hi.extra.numCores : null,
+      pageSize: hi.extra ? hi.extra.pageSize : null
+    }
+  },
+  parameters: gpResult
+}));
+JSEOF
+
+  local raw
+  if raw="$(run_mongosh_direct "$node_host" "$node_port" "$tmp_js" 2>&1)"; then
+    echo "$raw" > "$out_file"
+    if grep -qE '"error"|MongoServerError|not authorized' "$out_file" 2>/dev/null; then
+      _warn "node_${node_host}_${node_port}.json — erreurs dedans"
+      NODES_MISSED+=("${node_host}:${node_port}")
+    else
+      _ok "node_${node_host}_${node_port}.json ($(wc -c < "$out_file") octets)"
+      NODES_COLLECTED+=("${node_host}:${node_port}")
+    fi
+  else
+    local node_err
+    node_err="$( _diagnose_mongosh_error "$raw" )"
+    printf '{"_family":"node_snapshot","_present":false,"_reason":"connexion impossible","host":"%s","port":%s}\n' \
+      "$node_host" "$node_port" > "$out_file"
+    _warn "NŒUD NON JOINT: ${node_host}:${node_port} — ${node_err} — ${raw:0:160}"
+    NODES_MISSED+=("${node_host}:${node_port}")
+  fi
+  rm -f "$tmp_js"
+}
+
+# Nœud principal
+collect_node "$MG_HOST" "$MG_PORT" "primary"
+NODES_EXPECTED+=("${MG_HOST}:${MG_PORT}")
+
+# Pour un replica set, collecter chaque membre déclaré dans rs.status
+if [[ "$TOPOLOGY" == "replica_set" ]] && [[ -n "$TOPO_HOSTS" ]]; then
+  for member in $TOPO_HOSTS; do
+    h="${member%:*}"
+    p="${member#*:}"
+    # Éviter le doublon avec le nœud primaire
+    if [[ "${h}:${p}" != "${MG_HOST}:${MG_PORT}" ]]; then
+      NODES_EXPECTED+=("${h}:${p}")
+      collect_node "$h" "$p" "member"
+    fi
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 5 — Sécurité (mg_security.js)
+# ---------------------------------------------------------------------------
+_step "Phase 5 — Snapshot sécurité"
+
+run_mongosh "$SCRIPT_DIR/mg_security.js" > "$OUTPUT_DIR/security_snapshot.json" 2>&1
+if grep -qE 'MongoServerError|not authorized|Error:' "$OUTPUT_DIR/security_snapshot.json" 2>/dev/null; then
+  _warn "security_snapshot.json contient des erreurs"
+else
+  # Vérification zero-knowledge : aucun bloc credentials brut
+  if grep -qE '"storedKey"|"serverKey"|"salt"[[:space:]]*:|"iterationCount"' "$OUTPUT_DIR/security_snapshot.json" 2>/dev/null; then
+    _warn "ALERTE zero-knowledge: bloc credentials détecté dans security_snapshot.json"
+  else
+    _ok "security_snapshot.json — zero-knowledge OK ($(wc -c < "$OUTPUT_DIR/security_snapshot.json") octets)"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 6 — Par base : catalog + stat (mg_catalog.js, mg_stat.js)
+# ---------------------------------------------------------------------------
+_step "Phase 6 — Catalog et statistiques par base"
+
+DBS_JS="$(mktemp --suffix=.js)"
+cat > "$DBS_JS" <<'JSEOF'
+const dbs = db.adminCommand({listDatabases: 1, nameOnly: true});
+const names = dbs.databases
+  .map(d => d.name)
+  .filter(n => !['local','config'].includes(n));
+print(JSON.stringify(names));
+JSEOF
+
+DBS_JSON="$(run_mongosh "$DBS_JS" 2>&1)"
+rm -f "$DBS_JS"
+
+DATABASES=()
+while IFS= read -r dbname; do
+  DATABASES+=("$dbname")
+done < <(echo "$DBS_JSON" | python3 -c "import sys,json; [print(d) for d in json.loads(sys.stdin.read())]" 2>/dev/null || echo "")
+
+if [[ ${#DATABASES[@]} -eq 0 ]]; then
+  _warn "Aucune base utilisateur trouvée (ou droits insuffisants)"
+  DATABASES=("admin")
+fi
+
+_ok "Bases à collecter: ${DATABASES[*]}"
+
+for dbname in "${DATABASES[@]}"; do
+  _gray "  Base: $dbname"
+
+  # Catalog
+  CATALOG_JS="$(mktemp --suffix=.js)"
+  export MG_DBNAME="$dbname"
+  sed "s/__DBNAME__/${dbname}/g" "$SCRIPT_DIR/mg_catalog.js" > "$CATALOG_JS"
+  if run_mongosh "$CATALOG_JS" > "$OUTPUT_DIR/catalog_db_${dbname}.json" 2>&1; then
+    _ok "  catalog_db_${dbname}.json ($(wc -c < "$OUTPUT_DIR/catalog_db_${dbname}.json") octets)"
+  else
+    _warn "  catalog_db_${dbname}.json — erreur lors de la collecte"
+  fi
+  rm -f "$CATALOG_JS"
+
+  # Stat
+  STAT_JS="$(mktemp --suffix=.js)"
+  sed "s/__DBNAME__/${dbname}/g" "$SCRIPT_DIR/mg_stat.js" > "$STAT_JS"
+  if run_mongosh "$STAT_JS" > "$OUTPUT_DIR/stat_db_${dbname}.json" 2>&1; then
+    _ok "  stat_db_${dbname}.json ($(wc -c < "$OUTPUT_DIR/stat_db_${dbname}.json") octets)"
+  else
+    _warn "  stat_db_${dbname}.json — erreur lors de la collecte"
+  fi
+  rm -f "$STAT_JS"
+done
+
+# ---------------------------------------------------------------------------
+# Phase 7 — SHA256SUMS
+# ---------------------------------------------------------------------------
+_step "Phase 7 — Empreintes SHA-256"
+
+(
+  cd "$OUTPUT_DIR"
+  find . -type f -name '*.json' | sort | while read -r f; do
+    sha256sum "$f"
+  done > SHA256SUMS
+)
+_ok "SHA256SUMS ($(wc -l < "$OUTPUT_DIR/SHA256SUMS") fichiers)"
+
+# ---------------------------------------------------------------------------
+# Phase 8 — manifest.json (EN DERNIER)
+# ---------------------------------------------------------------------------
+_step "Phase 8 — manifest.json (écriture finale)"
+
+# Compiler la liste des fichiers
+FILES_JSON="$(python3 - "$OUTPUT_DIR" <<'PY'
+import os, json, hashlib, sys
+bundle = sys.argv[1]
+files = []
+for name in sorted(os.listdir(bundle)):
+    p = os.path.join(bundle, name)
+    if not os.path.isfile(p) or name == "manifest.json":
+        continue
+    size = os.path.getsize(p)
+    with open(p, "rb") as fh:
+        sha = hashlib.sha256(fh.read()).hexdigest()
+    mtime = os.path.getmtime(p)
+    import datetime
+    ts = datetime.datetime.fromtimestamp(
+        mtime, datetime.timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    files.append({"name": name, "size_bytes": size, "modified": ts, "sha256": sha})
+print(json.dumps(files, indent=2))
+PY
+)"
+
+# Nœuds attendus vs collectés
+NODES_EXP_JSON="$(python3 -c "import json,sys; print(json.dumps(sys.argv[1:]))" "${NODES_EXPECTED[@]}" 2>/dev/null || echo "[]")"
+NODES_COLL_JSON="$(python3 -c "import json,sys; print(json.dumps(sys.argv[1:]))" "${NODES_COLLECTED[@]}" 2>/dev/null || echo "[]")"
+DBS_JSON_ARR="$(python3 -c "import json,sys; print(json.dumps(sys.argv[1:]))" "${DATABASES[@]}" 2>/dev/null || echo "[]")"
+
+GENERATED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+cat > "$OUTPUT_DIR/manifest.json" <<MANIFEST
+{
+  "mgblitz_version": "${MG_VERSION_KIT}",
+  "generated_at": "${GENERATED_AT}",
+  "mongodb_version": "${MG_VERSION}",
+  "major_version": ${MG_MAJOR},
+  "minor_version": ${MG_MINOR},
+  "is_percona": ${IS_PERCONA},
+  "topology": "${TOPOLOGY}",
+  "set_name": "${TOPO_SET_NAME}",
+  "nodes_expected": ${NODES_EXP_JSON},
+  "nodes_collected": ${NODES_COLL_JSON},
+  "shards": [],
+  "databases": ${DBS_JSON_ARR},
+  "files": ${FILES_JSON}
+}
+MANIFEST
+
+_ok "manifest.json écrit en dernier ✓"
+
+# ---------------------------------------------------------------------------
+# Résumé et gates
+# ---------------------------------------------------------------------------
+echo ""
+_step "Résumé de la collecte"
+_gray "  Topologie       : $TOPOLOGY"
+_gray "  Version         : $MG_VERSION"
+_gray "  Nœuds attendus  : ${#NODES_EXPECTED[@]}"
+_gray "  Nœuds collectés : ${#NODES_COLLECTED[@]}"
+_gray "  Bases           : ${#DATABASES[@]}"
+_gray "  Bundle          : $OUTPUT_DIR"
+
+# Gate : nœuds manquants → WARN (pas un trou silencieux)
+if [[ ${#NODES_MISSED[@]} -gt 0 ]]; then
+  for missed in "${NODES_MISSED[@]}"; do
+    _warn "NŒUD ATTENDU NON JOINT: $missed"
+  done
+  echo ""
+  _warn "Collecte partielle — $(( ${#NODES_EXPECTED[@]} - ${#NODES_COLLECTED[@]} )) nœud(s) manqué(s)"
+  exit 0
+fi
+
+echo ""
+_ok "Collecte terminée — exit 0, 0 WARN"

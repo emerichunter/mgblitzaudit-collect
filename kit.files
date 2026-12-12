@@ -1,0 +1,14 @@
+mg_collect.sh
+mg_collect.ps1
+mg_collect.js
+mg_cluster.js
+mg_catalog.js
+mg_stat.js
+mg_security.js
+docs/collection-guide.md
+tests/battle-test.sh
+tests/mongo/seed_bad_cluster.js
+tests/mongo/expected.json
+tests/run-findings-tests.sh
+kit.files
+kit.name

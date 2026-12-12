@@ -1,0 +1,54 @@
+{
+  "_description": "Résultats attendus après seed_bad_cluster.js — un statut par famille de contrôle",
+  "_format": "controle: {statut_attendu, severite, description}",
+  "controls": {
+    "schema_no_validator_appdb_events": {
+      "expected_status": "FAIL",
+      "severity": "MED",
+      "description": "collection appdb.events sans validator ($jsonSchema absent)",
+      "detection": "catalog_db_appdb.json: collections[name=events].options._validator_present == false"
+    },
+    "schema_no_validator_appdb_logs": {
+      "expected_status": "FAIL",
+      "severity": "MED",
+      "description": "collection appdb.logs sans validator et sans TTL",
+      "detection": "catalog_db_appdb.json: collections[name=logs].options._validator_present == false"
+    },
+    "index_no_ttl_appdb_logs": {
+      "expected_status": "FAIL",
+      "severity": "MED",
+      "description": "collection appdb.logs sans index TTL (croissance non bornée)",
+      "detection": "catalog_db_appdb.json: collections[name=logs].indexes — aucun expireAfterSeconds"
+    },
+    "schema_no_validator_reporting_metrics": {
+      "expected_status": "FAIL",
+      "severity": "MED",
+      "description": "collection reporting.metrics sans validator",
+      "detection": "catalog_db_reporting.json: collections[name=metrics].options._validator_present == false"
+    },
+    "security_user_root_role": {
+      "expected_status": "FAIL",
+      "severity": "HIGH",
+      "description": "user 'admin_too_powerful' avec rôle root en prod",
+      "detection": "security_snapshot.json: users[user=admin_too_powerful].roles contient {role: root}"
+    },
+    "security_weak_scram_sha1": {
+      "expected_status": "FAIL_OR_SKIP",
+      "severity": "HIGH",
+      "description": "user 'weak_user' avec SCRAM-SHA-1 (mécanisme faible) — peut être refusé par MongoDB 6.0+",
+      "detection": "security_snapshot.json: users[user=weak_user].credential_types contient SCRAM-SHA-1_WEAK"
+    },
+    "zero_knowledge_no_credentials_block": {
+      "expected_status": "PASS",
+      "severity": "CRIT",
+      "description": "Aucun bloc credentials brut (storedKey/serverKey/salt/iterationCount) dans le bundle",
+      "detection": "battle-test: SECRET_ERE ne matche aucun fichier JSON"
+    },
+    "profiler_disabled": {
+      "expected_status": "FAIL",
+      "severity": "HIGH",
+      "description": "Profiler désactivé (was:0) — aucune visibilité sur les requêtes lentes",
+      "detection": "stat_db_appdb.json: profiling_status.was == 0"
+    }
+  }
+}
