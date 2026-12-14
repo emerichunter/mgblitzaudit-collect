@@ -568,16 +568,24 @@ def check_stab_m03(bundle):
 
 
 def check_sec_m01(bundle):
-    """SEC-M01 : authentification désactivée."""
+    """SEC-M01 : authentification désactivée.
+
+    Sur un serveur authentifié, l'absence d'authentification n'est pas un
+    finding : le contrôle est non applicable (NA motivé), pas un FAIL. Le champ
+    mesure est `authorizationEnabled` (lu sur le serveur) ; `auth_enabled` est
+    conservé pour les anciens bundles.
+    """
     data, err = load_json(bundle, "security_snapshot.json")
     if err:
         return None, err
-    auth_enabled = data.get("auth_enabled") if isinstance(data, dict) else None
+    auth_enabled = data.get("authorizationEnabled") if isinstance(data, dict) else None
+    if not isinstance(auth_enabled, bool):
+        auth_enabled = data.get("auth_enabled") if isinstance(data, dict) else None
     if auth_enabled is False:
-        return True, "auth_enabled=false (security.authorization absent/disabled)"
+        return True, "authorizationEnabled=false (security.authorization absent/disabled)"
     if auth_enabled is True:
-        return False, "auth_enabled=true"
-    return None, "auth_enabled illisible"
+        return None, "authentification active — contrôle désactivé non applicable (NA motivé)"
+    return None, "authorizationEnabled/auth_enabled illisible"
 
 
 def check_sec_m02(bundle):

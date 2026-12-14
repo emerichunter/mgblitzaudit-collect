@@ -26,22 +26,28 @@
 #  Options:
 #    --host HOST              Hôte MongoDB (défaut: localhost)
 #    --port PORT              Port MongoDB (défaut: 27017)
-#    --user USER              Utilisateur MongoDB
-#    --password PASSWORD      Mot de passe (ou export MG_PASSWORD)
+#    --user USER              Utilisateur MongoDB (ou export MG_USER)
+#    --password PASSWORD      Mot de passe (ou export MG_PASSWORD / MG_PASS)
+#    --password-file FILE     Lit le mot de passe dans FILE (préféré à argv)
 #    --auth-db DATABASE       Base d'authentification (défaut: admin)
 #    --output-dir DIR         Répertoire de sortie
 #    --docker-container NAME  Exécuter mongosh dans ce conteneur Docker
 #    -h, --help               Afficher cette aide
 #
+#  Sécurité : le mot de passe n'est jamais écrit dans le bundle, le manifeste,
+#  SHA256SUMS ni un nom de fichier. La chaîne de connexion transmise à mongosh
+#  passe par l'environnement (pas par argv) et le manifeste ne stocke qu'une
+#  référence expurgée mongodb://host:port/?authSource=... sans identifiants.
+#
 #  Exemples:
 #    # Standalone sans auth
 #    ./mg_collect.sh --host localhost --port 27017
 #
-#    # Avec authentification
-#    ./mg_collect.sh --host monserveur --port 27017 --user auditeur --password secret
+#    # Avec authentification (mot de passe hors argv via fichier)
+#    ./mg_collect.sh --host monserveur --port 27017 --user auditeur --password-file /run/secrets/mongo
 #
-#    # Via Docker
-#    ./mg_collect.sh --docker-container mgblitz-test --user root --password secret
+#    # Via Docker (identifiants par variables d'environnement)
+#    MG_USER=auditeur MG_PASS=... ./mg_collect.sh --docker-container mgblitz-test
 # =============================================================================
 
 set -euo pipefail
@@ -54,8 +60,9 @@ MG_VERSION_KIT="1.0"
 # ---------------------------------------------------------------------------
 MG_HOST="localhost"
 MG_PORT=27017
-MG_USER=""
-MG_PASSWORD="${MG_PASSWORD:-}"
+MG_USER="${MG_USER:-}"
+MG_PASSWORD="${MG_PASSWORD:-${MG_PASS:-}}"
+MG_PASSWORD_FILE=""
 MG_AUTH_DB="admin"
 OUTPUT_DIR=""
 DOCKER_CONTAINER=""
@@ -83,6 +90,7 @@ while [[ $# -gt 0 ]]; do
     --port)              MG_PORT="${2:-27017}";         shift 2 ;;
     --user)              MG_USER="${2:-}";              shift 2 ;;
     --password)          MG_PASSWORD="${2:-}";          shift 2 ;;
+    --password-file)     MG_PASSWORD_FILE="${2:-}";     shift 2 ;;
     --auth-db)           MG_AUTH_DB="${2:-admin}";      shift 2 ;;
     --output-dir)        OUTPUT_DIR="${2:-}";           shift 2 ;;
     --docker-container)  DOCKER_CONTAINER="${2:-}";     shift 2 ;;
@@ -90,6 +98,20 @@ while [[ $# -gt 0 ]]; do
     *)                   _err "Option inconnue: $1" ;;
   esac
 done
+
+# ---------------------------------------------------------------------------
+# Identifiants
+# ---------------------------------------------------------------------------
+# Priorité au fichier : un mot de passe dans argv est visible via ps. La
+# variable d'environnement reste acceptée pour les plateformes qui ne peuvent
+# pas monter de fichier. Aucune valeur n'est jamais affichée par le collecteur.
+if [[ -n "$MG_PASSWORD_FILE" ]]; then
+  [[ -f "$MG_PASSWORD_FILE" ]] || _err "Fichier de mot de passe introuvable: $MG_PASSWORD_FILE"
+  MG_PASSWORD="$(cat "$MG_PASSWORD_FILE")"
+fi
+
+# Référence de connexion expurgée, seule forme autorisée dans le bundle.
+MG_CONN_REDACTED="mongodb://${MG_HOST}:${MG_PORT}/?authSource=${MG_AUTH_DB}"
 
 # ---------------------------------------------------------------------------
 # Wrapper mongosh
@@ -109,8 +131,32 @@ _diagnose_mongosh_error() {
   fi
 }
 
+# Exécute mongosh sans jamais exposer l'URI (donc le mot de passe) dans argv.
+# L'URI et le script JS sont exportés dans l'environnement du processus ; en
+# mode Docker, `docker exec -e VAR` recopie la variable sans recopier sa valeur
+# dans la ligne de commande visible au ps de l'hôte.
+_run_mongosh_with_uri() {
+  local conn_uri="$1" js_file="$2"
+  shift 2
+  local extra_args=("$@")
+
+  export MG_ZK_CONN_URI="$conn_uri"
+  export MG_ZK_JS="$(cat "$js_file")"
+
+  if [[ -n "$DOCKER_CONTAINER" ]]; then
+    docker exec -e MG_ZK_CONN_URI -e MG_ZK_JS "$DOCKER_CONTAINER" \
+      sh -c 'exec mongosh --quiet --norc "$MG_ZK_CONN_URI" "$@" --eval "$MG_ZK_JS"' _ \
+      "${extra_args[@]}"
+  else
+    sh -c 'exec mongosh --quiet --norc "$MG_ZK_CONN_URI" "$@" --eval "$MG_ZK_JS"' _ \
+      "${extra_args[@]}"
+  fi
+
+  unset MG_ZK_CONN_URI MG_ZK_JS
+}
+
 run_mongosh() {
-  # Le fichier JS vit sur l'hôte. En mode local, mongosh le lit par --file.
+  # Le fichier JS vit sur l'hôte. En mode local, mongosh le lit par --eval.
   # En mode Docker, le fichier n'existe pas dans le conteneur : on passe son
   # contenu via --eval (un seul argument, multilignes et guillemets préservés).
   local js_file="$1"
@@ -125,17 +171,7 @@ run_mongosh() {
     conn_uri="mongodb://${MG_HOST}:${MG_PORT}/admin"
   fi
 
-  if [[ -n "$DOCKER_CONTAINER" ]]; then
-    docker exec "$DOCKER_CONTAINER" mongosh --quiet --norc \
-      "$conn_uri" \
-      "${extra_args[@]}" \
-      --eval "$(cat "$js_file")"
-  else
-    mongosh --quiet --norc \
-      "$conn_uri" \
-      "${extra_args[@]}" \
-      --file "$js_file"
-  fi
+  _run_mongosh_with_uri "$conn_uri" "$js_file" "${extra_args[@]}"
 }
 
 run_mongosh_direct() {
@@ -151,12 +187,7 @@ run_mongosh_direct() {
     conn_uri="mongodb://${host}:${port}/admin?directConnection=true"
   fi
 
-  if [[ -n "$DOCKER_CONTAINER" ]]; then
-    docker exec "$DOCKER_CONTAINER" mongosh --quiet --norc "$conn_uri" \
-      --eval "$(cat "$js_file")"
-  else
-    mongosh --quiet --norc "$conn_uri" --file "$js_file"
-  fi
+  _run_mongosh_with_uri "$conn_uri" "$js_file"
 }
 
 # ---------------------------------------------------------------------------
@@ -654,6 +685,7 @@ cat > "$OUTPUT_DIR/manifest.json" <<MANIFEST
   "is_percona": ${IS_PERCONA},
   "topology": "${TOPOLOGY}",
   "set_name": "${TOPO_SET_NAME}",
+  "connection_ref": "${MG_CONN_REDACTED}",
   "nodes_expected": ${NODES_EXP_JSON},
   "nodes_collected": ${NODES_COLL_JSON},
   "shards": [],

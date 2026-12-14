@@ -8,9 +8,15 @@
 const result = {
   _family: "security_snapshot",
   _collected_at: new Date().toISOString(),
+  // Mesuré sur le serveur (getCmdLineOpts / getParameter), jamais déduit côté
+  // collecteur. `auth_enabled` reste pour compatibilité des bundles existants.
+  authorizationEnabled: null,
+  authorizationEnabled_source: null,
   auth_enabled: null,
+  authenticated_user_count: null,
   authentication_mechanisms: null,
   users: [],
+  get_users_test_db: null,
   roles: [],
   tls: null,
   bind_ip: null,
@@ -32,6 +38,12 @@ try {
   const setParam = parsed.setParameter || {};
 
   result.auth_enabled = !!(security.authorization && security.authorization !== "disabled");
+  // Lecture directe de l'option serveur : "enabled"/true = autorisation active.
+  if (security.authorization !== undefined) {
+    result.authorizationEnabled = security.authorization === true ||
+      security.authorization === "enabled";
+    result.authorizationEnabled_source = "getCmdLineOpts.parsed.security.authorization";
+  }
   result.tls = {
     mode: net.tls ? (net.tls.mode || null) : (net.ssl ? (net.ssl.mode || null) : "not_configured"),
     // Noms de fichiers (structure, pas le contenu)
@@ -98,6 +110,29 @@ try {
   result.javascript_enabled = null;
 }
 
+// getParameter authorizationEnabled : quand le serveur l'expose, c'est la
+// lecture la plus directe. Ignoré silencieusement sur les versions qui ne le
+// connaissent pas (on garde alors la valeur lue dans getCmdLineOpts).
+try {
+  const gpAuth = db.adminCommand({ getParameter: 1, authorizationEnabled: 1 });
+  if (typeof gpAuth.authorizationEnabled === "boolean") {
+    result.authorizationEnabled = gpAuth.authorizationEnabled;
+    result.authorizationEnabled_source = "getParameter.authorizationEnabled";
+  }
+} catch (e) {
+  // Paramètre inconnu ou droits insuffisants : ne pas écraser la mesure.
+}
+
+// Preuve d'authentification : connectionStatus expose les utilisateurs
+// authentifiés sur cette session. Aucun credential, seulement user/db.
+try {
+  const cs = db.adminCommand({ connectionStatus: 1 });
+  const authUsers = (cs.authInfo && cs.authInfo.authenticatedUsers) || [];
+  result.authenticated_user_count = authUsers.length;
+} catch (e) {
+  result.authenticated_user_count = null;
+}
+
 // --- 3. Utilisateurs — TYPE de credentials UNIQUEMENT ----------------------
 // RÈGLE ZERO-KNOWLEDGE : storedKey, serverKey, salt, iterationCount
 // sont SUPPRIMÉS. On ne conserve que le type de mécanisme.
@@ -120,6 +155,22 @@ const sanitizeCredentials = (credentials) => {
   return types.length > 0 ? { credential_types: types } : { credential_types: ["NONE"] };
 };
 
+// Projection zero-knowledge d'un utilisateur : nom, base, noms de rôles et
+// TYPE de credential. Jamais `credentials`, jamais un hash, jamais un sel.
+const sanitizeUser = (u, defaultDb) => ({
+  user: u.user,
+  db: u.db || defaultDb,
+  roles: (u.roles || []).map(r => ({ role: r.role, db: r.db })),
+  credential_types: sanitizeCredentials(u.credentials),
+  customData_present: !!(u.customData && Object.keys(u.customData).length > 0),
+  mechanisms: u.mechanisms || []
+});
+
+const listUsers = (dbName) => {
+  const ui = db.getSiblingDB(dbName).getUsers();
+  return (ui.users || ui || []).map(u => sanitizeUser(u, dbName));
+};
+
 try {
   // Collecter les users de toutes les bases
   const allDbs = db.adminCommand({ listDatabases: 1, nameOnly: true });
@@ -127,28 +178,36 @@ try {
 
   for (const dbName of dbNames) {
     try {
-      const ui = db.getSiblingDB(dbName).getUsers();
-      for (const u of (ui.users || ui || [])) {
-        result.users.push({
-          user: u.user,
-          db: u.db || dbName,
-          roles: (u.roles || []).map(r => ({ role: r.role, db: r.db })),
-          // ZERO-KNOWLEDGE: on remplace credentials par le type uniquement
-          credential_types: sanitizeCredentials(u.credentials),
-          customData_present: !!(u.customData && Object.keys(u.customData).length > 0),
-          mechanisms: u.mechanisms || []
-        });
-      }
+      result.users.push(...listUsers(dbName));
     } catch (e) {
-      // Base sans droits — noter sans bloquer
+      // Base sans droits — noter sans bloquer, message court et sans secret.
       result.users.push({
         _error_db: dbName,
-        _reason: e.message
+        _reason: "getUsers impossible sur cette base (droits insuffisants)"
       });
     }
   }
 } catch (e) {
-  result.users = [{ _present: false, _reason: e.message }];
+  result.users = [{ _present: false, _reason: "listDatabases impossible (droits insuffisants)" }];
+}
+
+// --- 3b. getUsers() explicite sur la base de test --------------------------
+// Exigence de preuve : le bundle doit porter le résultat de db.getUsers() sur
+// blitz_bad_mongo, expurgé de tout credential.
+const TEST_DB = "blitz_bad_mongo";
+try {
+  const testUsers = listUsers(TEST_DB);
+  result.get_users_test_db = {
+    db: TEST_DB,
+    count: testUsers.length,
+    users: testUsers
+  };
+} catch (e) {
+  result.get_users_test_db = {
+    db: TEST_DB,
+    _present: false,
+    _reason: "getUsers impossible sur la base de test (droits insuffisants)"
+  };
 }
 
 // --- 4. Rôles personnalisés (hors built-in) --------------------------------
