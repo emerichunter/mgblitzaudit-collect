@@ -1,0 +1,97 @@
+# mgBlitzAudit Collect
+
+`mgBlitzAudit Collect` is a zero-knowledge MongoDB assessment collector: it
+captures the metadata and statistics a DBA needs to review performance,
+stability and security, without extracting documents.
+
+It runs the same way on a standalone instance, a replica set and a sharded
+cluster (through `mongos`).
+
+## What it collects
+
+- **Cluster snapshot**: topology (standalone, replica set or sharded, detected
+  from `hello` / `isdbgrid`), server version, connection counts, replication
+  info and default read/write concern.
+- **Per database**: collections and options, index definitions with
+  `$indexStats` access counters, TTL indexes, `$collStats` sizes and collection
+  scans.
+- **Statistics**: `serverStatus` (WiredTiger cache, queues, tickets), oplog
+  window, replication lag.
+- **Security snapshot**: `authorizationEnabled` read from the server, users
+  with their database and role names, TLS settings, `bindIp`, audit log
+  configuration, JavaScript execution, localhost auth bypass. Credential blocks
+  are never exported: only the mechanism type (`SCRAM-SHA-256`, `X509`, ...).
+- **Sharding snapshot** (on a sharded cluster): `config.shards`,
+  `config.collections` with shard keys, chunk distribution per shard, jumbo
+  chunks, balancer state, cluster version, sharded databases.
+- **Profile digest**: when the server already runs the database profiler, the
+  collector exports aggregated counters per query shape (hashed shape, call
+  count, `docsExamined`, `keysExamined`, `nreturned`, duration); never a
+  predicate and never a document.
+
+## What does not leave the server
+
+Documents, filter predicates, user passwords and password hashes. Query shapes
+are hashed with SHA-256. The connection string is stored redacted
+(`mongodb://host:port/?authSource=admin`), and the password is never written to
+the bundle, the manifest, `SHA256SUMS` or a file name.
+
+## Requirements
+
+- MongoDB 6.0, 7.0 or 8.0.
+- `mongosh` on the machine running the collector, or inside the container when
+  using the Docker option.
+- `bash` 4+ and `python3` for the manifest.
+
+## Quick start
+
+```bash
+# no authentication
+./mg_collect.sh --host localhost --port 27017
+
+# with authentication (keep the password out of argv)
+./mg_collect.sh --host mongo.example.com --port 27017 \
+  --user auditeur --password-file /run/secrets/mongo
+
+# inside a container
+MG_USER=auditeur MG_PASS=... ./mg_collect.sh --docker-container mg-prod
+```
+
+`--auth-db` selects the authentication database (default `admin`),
+`--output-dir` chooses the destination. `MG_USER` / `MG_PASSWORD` (or
+`MG_PASS`) can replace the flags.
+
+## Recommended privileges
+
+Use a dedicated account with `read` on the databases to audit, plus
+`clusterMonitor` for cluster-level statistics. The collector never needs write
+access.
+
+## Supported versions
+
+| Version | Replica set | Sharded cluster |
+|---|---|---|
+| MongoDB 6.0 | Validated live | Validated live |
+| MongoDB 7.0 | Validated live | Validated live |
+| MongoDB 8.0 | Validated live | Validated live |
+
+Authentication was validated live on 8.0 with a keyfile-protected replica set.
+Atlas and other managed offerings are not yet covered: they refuse the
+administrative commands the collector relies on, and the affected sections are
+written as `_present: false` with a reason rather than silently empty.
+
+## Verifying a bundle
+
+```bash
+bash tests/battle-test.sh /path/to/bundle
+python3 tests/mongo/check_findings.py --bundle /path/to/bundle
+python3 tests/mongo/check_findings.py --bundle /path/to/bundle \
+  --expected tests/mongo/expected-auth.tsv   # authenticated fixture
+```
+
+The test fixtures are `tests/mongo/seed-ALL.js` (replica set) and
+`tests/mongo/seed-sharded.js` (sharded cluster).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
