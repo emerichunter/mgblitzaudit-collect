@@ -86,7 +86,19 @@ bash mg_collect.sh \
   --password MOT_DE_PASSE_AUDIT
 ```
 
-Le collecteur détecte automatiquement la topologie via `db.hello()` et adapte la collecte (shards, config servers, etc.).
+Le collecteur détecte automatiquement la topologie via `db.hello()` : `msg == "isdbgrid"` identifie un routeur mongos et la topologie `sharded`. Il collecte alors, en plus des fichiers habituels, un fichier dédié `sharding_snapshot.json` :
+
+- `shards` : identifiant, hôte (`rs/host:port`) et état de chaque shard ;
+- `collections` : namespaces shardés, noms des champs de clé de shard, `unique`, `noBalance`, `dropped` ;
+- `chunk_distribution` : nombre de chunks par shard et par collection (zéros inclus) ;
+- `jumbo_chunks` / `total_jumbo` : chunks marqués `jumbo:true` (emplacement uniquement) ;
+- `balancer` : `enabled`, `running`, mode, fenêtre de balancer ;
+- `cluster_version` : `clusterId`, version minimale compatible et version courante ;
+- `sharded_databases` : bases shardées (`config.databases`).
+
+Le fichier est toujours écrit : sur un non-shardé il contient `{"_present": false, "_reason": "..."}`.
+
+> **Zero-knowledge.** Les bornes `min`/`max` des chunks contiennent des valeurs réelles de la clé de shard : elles ne sont jamais exportées. Seuls les noms de namespaces/champs et des compteurs sortent.
 
 ### 3.3 Sortie attendue (gate de collecte)
 
@@ -130,12 +142,28 @@ La vérification contrôle :
 mg_audit_MG80_20260510_143022/
   manifest.json          topologie, version, nœuds joints, inventaire
   cluster_snapshot.json  rs.status/conf, sh.status, oplog, defaultRWConcern
+  sharding_snapshot.json shards, collections shardées, chunks, jumbo, balancer
+                         (_present=false motivé sur un non-shardé)
   node_<host>_<port>.json  serverStatus par nœud (cache, tickets, connexions)
   security_snapshot.json   users (TYPE de hash), roles, TLS, bindIp
   catalog_db_<base>.json   collections, index, validators, $collStats
   stat_db_<base>.json      $indexStats, profiling, compteurs
   SHA256SUMS             empreintes vérifiables
 ```
+
+---
+
+## 5 bis. Contrôles sharding (SHARD-M01 à M04)
+
+| ID | Contrôle | Seuil / règle |
+|---|---|---|
+| SHARD-M01 | Chunks jumbo | au moins un `config.chunks.jumbo: true` |
+| SHARD-M02 | Clé de shard faible | clé à un seul champ, non `hashed`, non `unique` (namespaces système exclus) |
+| SHARD-M03 | Chunks déséquilibrés | écart absolu > 2 chunks **et** >= 30 % du total de la collection |
+| SHARD-M04 | Balancer inactif + déséquilibre | `enabled=false` ou `running=false` alors que SHARD-M03 est vrai |
+
+Sur un bundle non shardé, ces quatre contrôles sont `NA` (hors périmètre) et ne
+modifient pas le décompte de référence du harnais replica set (13/0/2).
 
 ---
 

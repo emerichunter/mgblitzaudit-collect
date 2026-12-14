@@ -3,6 +3,11 @@
 #  mgblitzaudit — Collecteur MongoDB v1.0  (bash)
 #  Zero-Knowledge snapshot bundle — replica set + standalone + shardé
 #
+#  Un cluster shardé produit les mêmes fichiers que les autres topologies plus
+#  sharding_snapshot.json (shards, collections shardées, chunks, jumbo,
+#  balancer, version du cluster). Sur un non-shardé, ce fichier est écrit avec
+#  {"_present": false, "_reason": ...} — jamais absent, jamais vide.
+#
 # =============================================================================
 #  PRÉREQUIS
 # =============================================================================
@@ -177,7 +182,7 @@ fi
 # Les modules JS doivent être présents sur l'hôte : en mode Docker ils sont
 # lus puis passés par --eval, donc une absence doit être signalée tout de suite
 # (et non noyée dans un fichier de sortie redirigé).
-for js in mg_cluster.js mg_security.js mg_catalog.js mg_stat.js; do
+for js in mg_cluster.js mg_sharding.js mg_security.js mg_catalog.js mg_stat.js; do
   [[ -f "$SCRIPT_DIR/$js" ]] || _err "fichier JS introuvable sur l'hôte: $SCRIPT_DIR/$js"
 done
 _ok "modules JS présents"
@@ -287,6 +292,20 @@ if grep -qE '"error"|MongoServerError|not authorized' "$OUTPUT_DIR/cluster_snaps
   _warn "cluster_snapshot.json contient des erreurs — vérifier les droits"
 else
   _ok "cluster_snapshot.json ($(wc -c < "$OUTPUT_DIR/cluster_snapshot.json") octets)"
+fi
+
+# ---------------------------------------------------------------------------
+# Phase 3b — Volet sharding (mg_sharding.js)
+# ---------------------------------------------------------------------------
+# Écrit toujours un document : _present=true sur mongos, _present=false motivé
+# ailleurs. Toute erreur inattendue est un WARN (pas un trou silencieux).
+_step "Phase 3b — Volet sharding"
+
+run_mongosh "$SCRIPT_DIR/mg_sharding.js" > "$OUTPUT_DIR/sharding_snapshot.json" 2>&1
+if grep -qE '"error"|MongoServerError|not authorized' "$OUTPUT_DIR/sharding_snapshot.json" 2>/dev/null; then
+  _warn "sharding_snapshot.json contient des erreurs — vérifier les droits"
+else
+  _ok "sharding_snapshot.json ($(wc -c < "$OUTPUT_DIR/sharding_snapshot.json") octets)"
 fi
 
 # ---------------------------------------------------------------------------

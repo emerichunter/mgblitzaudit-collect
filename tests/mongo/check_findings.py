@@ -31,6 +31,11 @@ HIGH_RATIO_MIN_DOCS = 1000             # ... avec au moins 1000 documents examin
 SLOW_SECONDARY_LAG_SEC = 60            # retard secondaire considéré anormal
 CACHE_SATURATION_RATIO = 0.80          # cache WiredTiger saturé au-delà de 80 %
 WIDE_INDEX_FIELDS = 5                  # index « très large » : >= 5 champs
+# Sharding : un déséquilibre est concluant si l'écart absolu de chunks entre
+# shards dépasse 2 ET représente au moins 30 % du total des chunks.
+SHARD_IMBALANCE_MIN_DELTA = 2
+SHARD_IMBALANCE_MIN_RATIO = 0.30
+SHARDING_SYSTEM_PREFIXES = ("config.", "admin.", "local.")
 
 
 def load_json(bundle, relative):
@@ -132,6 +137,93 @@ def catalog_entries(bundle):
             yield data.get("_database") or path.stem[len("catalog_db_"):], data
 
 
+def catalog_collection_names(bundle):
+    """Ensemble des noms de collections présents dans les catalogues du bundle."""
+    names = set()
+    for _db, data in catalog_entries(bundle):
+        for coll in data.get("collections", []) or []:
+            if isinstance(coll, dict) and coll.get("name"):
+                names.add(coll["name"])
+    return names
+
+
+def bundle_is_sharded(bundle):
+    """Vrai si le bundle provient d'un cluster shardé (mongos).
+
+    On privilégie manifest.topology puis cluster_snapshot.topology ; le volet
+    sharding_snapshot sert de dernier recours (utile sur un bundle partiel).
+    """
+    for relative, key in (("manifest.json", "topology"),
+                          ("cluster_snapshot.json", "topology")):
+        data, err = load_json(bundle, relative)
+        if err or not isinstance(data, dict):
+            continue
+        topology = data.get(key)
+        if topology == "sharded":
+            return True
+        if topology in ("replica_set", "standalone"):
+            return False
+    data, err = load_json(bundle, "sharding_snapshot.json")
+    if not err and isinstance(data, dict):
+        return data.get("_present") is True
+    return False
+
+
+def sharding_data(bundle):
+    """Charge sharding_snapshot.json ; renvoie (données, erreur/raison)."""
+    data, err = load_json(bundle, "sharding_snapshot.json")
+    if err:
+        return None, err
+    if not isinstance(data, dict):
+        return None, "sharding_snapshot.json n'est pas un objet JSON"
+    if data.get("_present") is not True:
+        reason = data.get("_reason") or "volet sharding absent (_present != true)"
+        return None, reason
+    return data, None
+
+
+def is_user_namespace(namespace):
+    """Exclut les namespaces système du périmètre des contrôles sharding."""
+    return (
+        isinstance(namespace, str)
+        and namespace
+        and not namespace.startswith(SHARDING_SYSTEM_PREFIXES)
+    )
+
+
+def sharding_imbalances(data):
+    """Liste des collections utilisateur dont les chunks sont déséquilibrés.
+
+    Renvoie une liste de tuples (namespace, distribution, delta, ratio).
+    La distribution est {shard: nombre_de_chunks}, zéros inclus.
+    """
+    shard_ids = [
+        shard.get("id") for shard in (data.get("shards") or [])
+        if isinstance(shard, dict) and shard.get("id")
+    ]
+    imbalances = []
+    for entry in data.get("chunk_distribution") or []:
+        if not isinstance(entry, dict):
+            continue
+        namespace = entry.get("namespace")
+        if not is_user_namespace(namespace):
+            continue
+        total = as_int(entry.get("total")) or 0
+        by_shard = entry.get("by_shard") or {}
+        if not isinstance(by_shard, dict):
+            continue
+        ids = shard_ids or list(by_shard.keys())
+        if len(ids) < 2 or total < 2:
+            continue
+        distribution = {sid: (as_int(by_shard.get(sid)) or 0) for sid in ids}
+        counts = list(distribution.values())
+        delta = max(counts) - min(counts)
+        ratio = delta / total if total else 0.0
+        if delta > SHARD_IMBALANCE_MIN_DELTA and ratio >= SHARD_IMBALANCE_MIN_RATIO:
+            imbalances.append((namespace, distribution, delta, ratio))
+    return imbalances
+
+
 def node_entries(bundle):
     """Itère (nom_fichier, données) sur les fichiers node_*.json."""
     for path in json_files(bundle, "node_*.json"):
@@ -200,6 +292,11 @@ def check_perf_m01(bundle):
 
 def check_perf_m02(bundle):
     """PERF-M02 : index redondant (clé préfixe strict d'une autre)."""
+    if "mg_seed_redundant" not in catalog_collection_names(bundle):
+        return None, (
+            "collection mg_seed_redundant absente "
+            "(faiblesse non plantée sur ce fixture)"
+        )
     hits = []
     inspected = 0
     for db, data in catalog_entries(bundle):
@@ -234,6 +331,11 @@ def check_perf_m02(bundle):
 
 def check_perf_m03(bundle):
     """PERF-M03 : collection scannée sans index (collectionScans)."""
+    if not ({"mg_seed_orders", "mg_seed_noindex"} & catalog_collection_names(bundle)):
+        return None, (
+            "collections de scan (mg_seed_orders / mg_seed_noindex) absentes "
+            "(faiblesse non plantée sur ce fixture)"
+        )
     best = None
     for db, data in stat_entries(bundle):
         for entry in data.get("collections_ops_counters", []) or []:
@@ -308,6 +410,11 @@ def check_perf_m04(bundle):
 
 def check_perf_m05(bundle):
     """PERF-M05 : index TTL présent mais mal configuré (ou absent)."""
+    if "mg_seed_ttl" not in catalog_collection_names(bundle):
+        return None, (
+            "collection mg_seed_ttl absente "
+            "(faiblesse non plantée sur ce fixture)"
+        )
     bad = []
     ttl_values = []
     ttl_present = False
@@ -527,6 +634,11 @@ def check_sec_m03(bundle):
 
 def check_perf_m08(bundle):
     """PERF-M08 : index à clé très large (>= 5 champs)."""
+    if "mg_seed_wide" not in catalog_collection_names(bundle):
+        return None, (
+            "collection mg_seed_wide absente "
+            "(faiblesse non plantée sur ce fixture)"
+        )
     hits = []
     max_fields = 0
     for db, data in catalog_entries(bundle):
@@ -555,6 +667,11 @@ def check_perf_m08(bundle):
 
 def check_perf_m09(bundle):
     """PERF-M09 : collection utilisateur sans index secondaire."""
+    if "mg_seed_noindex" not in catalog_collection_names(bundle):
+        return None, (
+            "collection mg_seed_noindex absente "
+            "(faiblesse non plantée sur ce fixture)"
+        )
     hits = []
     inspected = 0
     for db, data in catalog_entries(bundle):
@@ -581,7 +698,135 @@ def check_perf_m09(bundle):
     )
 
 
+def check_shard_m01(bundle):
+    """SHARD-M01 : chunks jumbo présents (config.chunks.jumbo == true)."""
+    data, err = sharding_data(bundle)
+    if err:
+        return None, err
+    jumbo_chunks = data.get("jumbo_chunks") or []
+    total = len(jumbo_chunks) if isinstance(jumbo_chunks, list) else 0
+    if total == 0:
+        total = as_int(data.get("total_jumbo")) or 0
+    if total == 0:
+        for entry in data.get("chunk_distribution") or []:
+            if isinstance(entry, dict):
+                total += as_int(entry.get("jumbo")) or 0
+    if total > 0:
+        namespaces = sorted({
+            item.get("namespace") for item in jumbo_chunks
+            if isinstance(item, dict) and item.get("namespace")
+        })
+        suffix = f" ({', '.join(namespaces[:3])})" if namespaces else ""
+        return True, f"{total} chunk(s) jumbo{suffix}"
+    return False, "aucun chunk marqué jumbo:true dans config.chunks"
+
+
+def check_shard_m02(bundle):
+    """SHARD-M02 : clé de shard simple, non unique et non hashed (clé faible).
+
+    Une clé unique ou hashed n'est pas signalée. Les namespaces système sont
+    hors périmètre. Le contrôle est volontairement conservateur : il cible la
+    forme « un seul champ, non hashed, non unique », qui ne garantit ni
+    l'unicité ni une distribution homogène.
+    """
+    data, err = sharding_data(bundle)
+    if err:
+        return None, err
+    weak = []
+    inspected = 0
+    for coll in data.get("collections") or []:
+        if not isinstance(coll, dict):
+            continue
+        namespace = coll.get("namespace")
+        if not is_user_namespace(namespace) or coll.get("dropped") is True:
+            continue
+        key = coll.get("shard_key")
+        if not isinstance(key, dict) or not key:
+            continue
+        inspected += 1
+        if len(key) != 1:
+            continue
+        field, direction = next(iter(key.items()))
+        if str(direction).lower() == "hashed":
+            continue
+        if coll.get("unique") is True:
+            continue
+        weak.append(f"{namespace} (clé {field} non unique, non hashed)")
+    if weak:
+        return True, "; ".join(weak[:3])
+    if inspected == 0:
+        return None, "aucune collection shardée utilisateur inspectée"
+    return False, (
+        f"{inspected} collection(s) shardée(s) inspectée(s), "
+        "aucune clé simple non unique/non hashed"
+    )
+
+
+def check_shard_m03(bundle):
+    """SHARD-M03 : chunks déséquilibrés entre shards.
+
+    Seuil documenté : écart absolu > SHARD_IMBALANCE_MIN_DELTA (2 chunks) ET
+    écart >= 30 % du total des chunks de la collection.
+    """
+    data, err = sharding_data(bundle)
+    if err:
+        return None, err
+    imbalances = sharding_imbalances(data)
+    if imbalances:
+        details = [
+            f"{ns} {dist} écart={delta} ({ratio * 100:.0f} %)"
+            for ns, dist, delta, ratio in imbalances[:3]
+        ]
+        return True, "; ".join(details)
+    inspected = [
+        entry for entry in (data.get("chunk_distribution") or [])
+        if isinstance(entry, dict)
+        and is_user_namespace(entry.get("namespace"))
+        and (as_int(entry.get("total")) or 0) >= 2
+    ]
+    if not inspected:
+        return None, (
+            "aucune collection utilisateur avec au moins 2 chunks "
+            "(distribution non mesurable)"
+        )
+    return False, (
+        f"{len(inspected)} collection(s) inspectée(s) : écart <= "
+        f"{SHARD_IMBALANCE_MIN_DELTA} ou < "
+        f"{int(SHARD_IMBALANCE_MIN_RATIO * 100)} % du total"
+    )
+
+
+def check_shard_m04(bundle):
+    """SHARD-M04 : balancer inactif alors que des chunks sont déséquilibrés."""
+    data, err = sharding_data(bundle)
+    if err:
+        return None, err
+    balancer = data.get("balancer")
+    if not isinstance(balancer, dict):
+        return None, "sharding_snapshot.balancer absent"
+    imbalances = sharding_imbalances(data)
+    if not imbalances:
+        return None, (
+            "aucun déséquilibre de chunks — condition « balancer inactif et "
+            "chunks déséquilibrés » non remplie"
+        )
+    enabled = balancer.get("enabled")
+    running = balancer.get("running")
+    inactive = enabled is False or running is False
+    detail = (
+        f"balancer enabled={enabled}, running={running}, "
+        f"{len(imbalances)} collection(s) déséquilibrée(s)"
+    )
+    if inactive:
+        return True, detail
+    return False, detail
+
+
 CHECKS = {
+    "SHARD-M01": check_shard_m01,
+    "SHARD-M02": check_shard_m02,
+    "SHARD-M03": check_shard_m03,
+    "SHARD-M04": check_shard_m04,
     "PERF-M01": check_perf_m01,
     "PERF-M02": check_perf_m02,
     "PERF-M03": check_perf_m03,
@@ -642,7 +887,9 @@ def main(argv=None):
 
     controls = read_expected(args.expected)
     passed = failed = skipped = 0
+    offscope = 0
     failures = []
+    sharded = bundle_is_sharded(bundle)
 
     if not args.quiet:
         print()
@@ -656,6 +903,18 @@ def main(argv=None):
             skipped += 1
             if not args.quiet:
                 print(f"  SKIP  {check_id} : {description} — NA (non applicable)")
+            continue
+
+        # Les contrôles SHARD-* ne s'appliquent qu'à un cluster shardé. Sur un
+        # replica set ou un standalone ils sont NA et ne dégradent pas le
+        # décompte de référence (13/0/2).
+        if check_id.startswith("SHARD-") and not sharded:
+            offscope += 1
+            if not args.quiet:
+                print(
+                    f"  SKIP  {check_id} : {description} — "
+                    "NA (topologie non shardée, contrôle sharding hors périmètre)"
+                )
             continue
 
         check = CHECKS.get(check_id)
@@ -683,6 +942,11 @@ def main(argv=None):
 
     print()
     print(f"  {passed} passés, {failed} échoués, {skipped} ignorés")
+    if offscope:
+        print(
+            f"  ({offscope} contrôle(s) SHARD-* non applicable(s) sur cette "
+            "topologie — hors décompte)"
+        )
     if failures:
         print()
         print("  Contrôles en échec :")
