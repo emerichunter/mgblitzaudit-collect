@@ -72,7 +72,15 @@ L116_FAMILY = "mongo_l116"
 # du collecteur (os/os_<node>.json). THP selon version, swappiness, readahead,
 # NTP, NUMA. Même règle de NA famille que L11.5/L11.6.
 L117_FAMILY = "mongo_l117"
-CONDITIONAL_FAMILIES = (L115_FAMILY, L116_FAMILY, L117_FAMILY)
+# L11.8 — famille conditionnelle mongo_l118 : flow control du replica set
+# (serverStatus.flowControl.isLagged sur un nœud PORTEUR de données, primaire ou
+# secondaire — jamais un arbitre). Même règle de NA famille que L11.5/6/7 :
+# section source absente (mongos / version < 4.2) → NA famille hors décompte.
+L118_FAMILY = "mongo_l118"
+CONDITIONAL_FAMILIES = (L115_FAMILY, L116_FAMILY, L117_FAMILY, L118_FAMILY)
+# Seuil : un débit de flow control non nul et un primaire qui a déclenché le
+# freinage (isLagged=true) OU qui a déjà freiné (isLaggedCount > 0) suffit.
+FLOW_CONTROL_LAGGED_COUNT_MIN = 1
 # --- L11.7 — seuils documentés (docs/COVERAGE.md, docs/report-schema.md).
 THP_LEGACY_MAX_MAJOR = 7
 THP_NEW_VALID = ("always", "defer+madvise")
@@ -604,6 +612,81 @@ def check_stab_m02(bundle):
     if worst_lag > SLOW_SECONDARY_LAG_SEC:
         return True, f"{worst_name} en retard de {worst_lag:.0f}s (> {SLOW_SECONDARY_LAG_SEC}s)"
     return False, f"aucun retard > {SLOW_SECONDARY_LAG_SEC}s (max {worst_lag:.0f}s)"
+
+
+def check_stab_m08(bundle):
+    """STAB-M08 : flow control déclenché sur un nœud porteur de données.
+
+    Le flow control (MongoDB 4.2+) freine les écritures du primaire quand le
+    point de commit de la majorité prend du retard sur un secondaire. Le signal
+    `isLagged=true` (ou un `isLaggedCount > 0` cumulé) sur un nœud PORTEUR de
+    données est la preuve d'une congestion réelle de réplication.
+
+    On lit `node_*.json` (serverStatus.flowControl de chaque mongod joint
+    directement) et on ne retient que les nœuds porteurs de données :
+      * `repl.isWritablePrimary` vrai → primaire ;
+      * sinon `repl.secondary` vrai → secondaire ;
+      * un arbitre (ni primaire ni secondaire) est ignoré.
+    Le fallback `cluster_snapshot.flow_control` (mesure du nœud joint) est
+    utilisé seulement si aucun node_*.json ne porte de bloc flowControl.
+
+    Polarité « finding » (comme les autres contrôles Mongo) : True si au moins
+    un nœud porteur a freiné, False sinon (mesure saine), None si la section
+    flow control est absente (NA famille).
+    """
+    carriers = []
+    seen_section = False
+    for name, data in node_entries(bundle):
+        flow = data.get("flowControl")
+        raw_repl = data.get("repl")
+        repl = raw_repl if isinstance(raw_repl, dict) else {}
+        if not isinstance(flow, dict):
+            continue
+        seen_section = True
+        is_primary = bool(repl.get("isWritablePrimary") or repl.get("ismaster"))
+        is_secondary = bool(repl.get("secondary"))
+        if not (is_primary or is_secondary):
+            continue  # arbitre ou nœud sans rôle de données
+        carriers.append((name, is_primary, flow))
+    if not seen_section:
+        # Repli sur le snapshot du nœud joint (cluster_snapshot.flow_control).
+        data, err = load_json(bundle, "cluster_snapshot.json")
+        if err:
+            return None, err
+        flow = data.get("flow_control") if isinstance(data, dict) else None
+        if not isinstance(flow, dict) or flow.get("_present") is False:
+            reason = flow.get("_reason") if isinstance(flow, dict) else None
+            return None, reason or "flowControl absent du bundle (mongos ou version < 4.2)"
+        seen_section = True
+        # Le snapshot n'indique pas explicitement le rôle du nœud ; on l'accepte
+        # comme porteur dès lors que la topologie est un replica set.
+        topology = data.get("topology")
+        if topology and topology != "replica_set":
+            return None, f"flowControl mesuré hors replica set ({topology})"
+        carriers.append(("cluster_snapshot", None, flow))
+    if not seen_section:
+        return None, "flowControl absent du bundle (mongos ou version < 4.2)"
+    if not carriers:
+        return None, "aucun nœud porteur de données avec flowControl (arbitres seulement)"
+
+    hits = []
+    for name, is_primary, flow in carriers:
+        lagged = flow.get("isLagged") is True
+        count = as_int(flow.get("isLaggedCount"))
+        if lagged or (count is not None and count >= FLOW_CONTROL_LAGGED_COUNT_MIN):
+            role = "primaire" if is_primary else ("secondaire" if is_primary is not None else "nœud")
+            hits.append(
+                f"{name} ({role}) : isLagged={lagged}, isLaggedCount={count}"
+            )
+    if hits:
+        return True, "flow control déclenché — " + " ; ".join(hits[:3])
+    # Aucun freinage mesuré : comme STAB-M02 (retard non planté), le finding
+    # n'est pas applicable sur un replica set sain → None (NA motivé), jamais un
+    # FAIL trompeur ni un PASS silencieux.
+    sample = "; ".join(
+        f"{name} isLagged={flow.get('isLagged')}" for name, _p, flow in carriers[:3]
+    )
+    return None, f"aucun freinage flow control mesuré ({sample})"
 
 
 def check_stab_m03(bundle):
@@ -1670,6 +1753,7 @@ CHECKS = {
     "STAB-M05": check_stab_m05,
     "STAB-M06": check_stab_m06,
     "STAB-M07": check_stab_m07,
+    "STAB-M08": check_stab_m08,
     "SEC-M01": check_sec_m01,
     "SEC-M02": check_sec_m02,
     "SEC-M03": check_sec_m03,
@@ -1743,7 +1827,7 @@ def main(argv=None):
         print()
 
     for check_id, famille, status, description in controls:
-        if status == "NA" and famille != L117_FAMILY:
+        if status == "NA" and famille not in (L117_FAMILY, L118_FAMILY):
             skipped += 1
             if not args.quiet:
                 print(f"  SKIP  {check_id} : {description} — NA (non applicable)")

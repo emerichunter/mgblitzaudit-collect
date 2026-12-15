@@ -65,6 +65,12 @@ cluster (through `mongos`).
   reads the host itself (`/proc` readable) and not through
   `--docker-container`; `--with-os` forces it, `--no-os` disables it.
 
+- **Replication flow control** (L11.8): each `node_*.json` carries
+  `serverStatus.flowControl` (`isLagged`, `isLaggedCount`, `isLaggedTimeMicros`,
+  `targetRateLimit`); the `STAB-M08` control flags a data-bearing node (primary
+  or secondary, never an arbiter) whose flow control fired. Absent on mongos /
+  MongoDB < 4.2 → NA famille.
+
 ## What does not leave the server
 
 Documents, filter predicates, user passwords and password hashes. Query shapes
@@ -141,6 +147,9 @@ python3 tests/mongo/proof-l115-corruption.py --bundle /path/to/bundle
 # must carry an os/ folder (run mg_os_collect.sh --manifest first).
 bash mg_os_collect.sh --bundle /path/to/bundle --manifest
 python3 tests/mongo/proof-l117-os-corruption.py --bundle /path/to/bundle
+
+# L11.8 : flow control (STAB-M08) flips on a replica-set bundle (harness == engine).
+python3 tests/mongo/proof-l118-flowcontrol-corruption.py --bundle /path/to/bundle
 ```
 
 The `mongo_l117` control family (OS settings: THP per version, swappiness,

@@ -66,3 +66,4 @@ OS-M02	mongo_l117	NA	vm.swappiness supérieur à 1
 OS-M03	mongo_l117	NA	Readahead des disques > 256 Ko (recommandé 8 Ko en 8.0)
 OS-M04	mongo_l117	NA	Horloge système non synchronisée (NTP/chrony)
 OS-M05	mongo_l117	NA	NUMA multi-nœuds sans interleave
+STAB-M08	mongo_l118	NA	Flow control declenche (isLagged=true ou isLaggedCount>0) sur un noeud porteur de donnees
