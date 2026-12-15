@@ -75,7 +75,8 @@ access.
 | MongoDB 7.0 | Validated live | Validated live |
 | MongoDB 8.0 | Validated live | Validated live |
 
-Authentication was validated live on 8.0 with a keyfile-protected replica set.
+Authentication was validated live on 6.0, 7.0 and 8.0 with a keyfile-protected
+replica set (`12 passés / 0 échoué / 3 ignorés` on each).
 Atlas and other managed offerings are not yet covered: they refuse the
 administrative commands the collector relies on, and the affected sections are
 written as `_present: false` with a reason rather than silently empty.
