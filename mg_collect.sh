@@ -32,7 +32,15 @@
 #    --auth-db DATABASE       Base d'authentification (défaut: admin)
 #    --output-dir DIR         Répertoire de sortie
 #    --docker-container NAME  Exécuter mongosh dans ce conteneur Docker
+#    --with-os                Collecter aussi les réglages OS Linux (os/os_<node>.json)
+#    --no-os                  Ne pas collecter les réglages OS
 #    -h, --help               Afficher cette aide
+#
+#  OS (L11.7) : sur un collecteur qui LIT l'hôte (pas --docker-container), la
+#  conformité OS Linux (THP, swappiness, readahead, FS, NUMA, NTP, noyau) est
+#  collectée automatiquement si /proc est lisible, sauf --no-os. Zéro
+#  connaissance : identifiant de nœud court (SHA-256 du hostname tronqué),
+#  jamais le hostname complet, jamais d'IP, jamais de secret.
 #
 #  Sécurité : le mot de passe n'est jamais écrit dans le bundle, le manifeste,
 #  SHA256SUMS ni un nom de fichier. La chaîne de connexion transmise à mongosh
@@ -66,6 +74,12 @@ MG_PASSWORD_FILE=""
 MG_AUTH_DB="admin"
 OUTPUT_DIR=""
 DOCKER_CONTAINER=""
+# L11.7 — collecte OS Linux (reglages hote) : auto si /proc est lisible (le
+# collecteur local lit l'hote qui l'execute), --with-os force, --no-os coupe.
+# En mode --docker-container, l'hote vu par le collecteur n'est PAS le serveur
+# Mongo : la collecte OS n'est faite qu'avec --with-os explicite (constat
+# documente dans docs/collection-guide.md).
+WITH_OS="auto"
 
 # ---------------------------------------------------------------------------
 # Helpers d'affichage
@@ -94,6 +108,8 @@ while [[ $# -gt 0 ]]; do
     --auth-db)           MG_AUTH_DB="${2:-admin}";      shift 2 ;;
     --output-dir)        OUTPUT_DIR="${2:-}";           shift 2 ;;
     --docker-container)  DOCKER_CONTAINER="${2:-}";     shift 2 ;;
+    --with-os)           WITH_OS="yes";                 shift ;;
+    --no-os)             WITH_OS="no";                  shift ;;
     -h|--help)           usage ;;
     *)                   _err "Option inconnue: $1" ;;
   esac
@@ -720,13 +736,49 @@ PY
 done
 
 # ---------------------------------------------------------------------------
+# Phase 6b — Conformité OS Linux (L11.7)
+# ---------------------------------------------------------------------------
+# Jamais bloquant : une source illisible produit des clés null motivées côté
+# fichier, et un échec du script OS n'empêche pas la collecte Mongo de se
+# terminer. La phase est conditionnée par `if`/`elif` (liaison shell) et pas
+# par le statut d'une affectation précédente.
+OS_COLLECTED="false"
+OS_SKIP_REASON=""
+if [[ "$WITH_OS" == "no" ]]; then
+  OS_SKIP_REASON="désactivée (--no-os)"
+elif [[ ! -r /proc/sys/kernel/osrelease ]]; then
+  OS_SKIP_REASON="/proc non lisible sur la machine du collecteur"
+elif [[ -n "$DOCKER_CONTAINER" && "$WITH_OS" != "yes" ]]; then
+  OS_SKIP_REASON="mode --docker-container : l'hôte du collecteur n'est pas le serveur Mongo (relancer avec --with-os pour assumer cette mesure)"
+elif [[ -f "$SCRIPT_DIR/mg_os_collect.sh" ]]; then
+  _step "Phase 6b — Conformité OS Linux"
+  if bash "$SCRIPT_DIR/mg_os_collect.sh" --bundle "$OUTPUT_DIR" --data-dir "$OUTPUT_DIR" >/dev/null 2>&1; then
+    OS_FILE_COUNT="$(find "$OUTPUT_DIR/os" -maxdepth 1 -name 'os_*.json' | wc -l)"
+    if [[ "$OS_FILE_COUNT" -ge 1 ]]; then
+      OS_COLLECTED="true"
+      _ok "os/ : ${OS_FILE_COUNT} fichier(s) de conformité OS"
+    else
+      OS_SKIP_REASON="mg_os_collect.sh a terminé sans écrire os/os_*.json"
+    fi
+  else
+    OS_SKIP_REASON="échec du collecteur OS (mg_os_collect.sh) — voir sa sortie directe"
+  fi
+else
+  OS_SKIP_REASON="mg_os_collect.sh introuvable à côté du collecteur"
+fi
+if [[ "$OS_COLLECTED" != "true" ]]; then
+  _warn "OS non collecté : $OS_SKIP_REASON"
+fi
+
+# ---------------------------------------------------------------------------
 # Phase 7 — SHA256SUMS
 # ---------------------------------------------------------------------------
 _step "Phase 7 — Empreintes SHA-256"
 
 (
   cd "$OUTPUT_DIR"
-  find . -type f -name '*.json' | sort | while read -r f; do
+  # Tous les JSON du bundle, dossier os/ (L11.7) inclus : find récursif.
+  find . -type f -name '*.json' | LC_ALL=C sort | while read -r f; do
     sha256sum "$f"
   done > SHA256SUMS
 )
@@ -741,11 +793,21 @@ _step "Phase 8 — manifest.json (écriture finale)"
 FILES_JSON="$(python3 - "$OUTPUT_DIR" <<'PY'
 import os, json, hashlib, sys
 bundle = sys.argv[1]
+paths = []
+def _walk(root, prefix=""):
+    for name in sorted(os.listdir(root)):
+        p = os.path.join(root, name)
+        rel = f"{prefix}{name}"
+        if os.path.isdir(p) and not os.path.islink(p):
+            _walk(p, rel + "/")
+            continue
+        if not os.path.isfile(p) or rel == "manifest.json":
+            continue
+        paths.append(rel)
+_walk(bundle)
 files = []
-for name in sorted(os.listdir(bundle)):
-    p = os.path.join(bundle, name)
-    if not os.path.isfile(p) or name == "manifest.json":
-        continue
+for rel in paths:
+    p = os.path.join(bundle, rel)
     size = os.path.getsize(p)
     with open(p, "rb") as fh:
         sha = hashlib.sha256(fh.read()).hexdigest()
@@ -754,7 +816,7 @@ for name in sorted(os.listdir(bundle)):
     ts = datetime.datetime.fromtimestamp(
         mtime, datetime.timezone.utc
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    files.append({"name": name, "size_bytes": size, "modified": ts, "sha256": sha})
+    files.append({"name": rel, "size_bytes": size, "modified": ts, "sha256": sha})
 print(json.dumps(files, indent=2))
 PY
 )"
@@ -765,6 +827,23 @@ NODES_COLL_JSON="$(python3 -c "import json,sys; print(json.dumps(sys.argv[1:]))"
 DBS_JSON_ARR="$(python3 -c "import json,sys; print(json.dumps(sys.argv[1:]))" "${DATABASES[@]}" 2>/dev/null || echo "[]")"
 
 GENERATED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+# Famille OS (L11.7) : déclarée dans le manifeste. Absente -> _present:false
+# motivé (jamais un chemin silencieux). Le fichier os/os_<node>.json reste la
+# source de vérité des contrôles.
+if [[ "$OS_COLLECTED" == "true" ]]; then
+  OS_MANIFEST_JSON="$(python3 - "$OUTPUT_DIR" <<'PY'
+import glob, json, os, sys
+bundle = sys.argv[1]
+files = sorted(os.path.basename(p) for p in glob.glob(os.path.join(bundle, "os", "os_*.json")))
+print(json.dumps({"_present": True, "files": ["os/" + name for name in files]}))
+PY
+)"
+else
+  OS_MANIFEST_JSON="$(python3 -c \
+    'import json,sys; print(json.dumps({"_present": False, "_reason": sys.argv[1]}))' \
+    "$OS_SKIP_REASON")"
+fi
 
 cat > "$OUTPUT_DIR/manifest.json" <<MANIFEST
 {
@@ -781,6 +860,7 @@ cat > "$OUTPUT_DIR/manifest.json" <<MANIFEST
   "nodes_collected": ${NODES_COLL_JSON},
   "shards": [],
   "databases": ${DBS_JSON_ARR},
+  "os": ${OS_MANIFEST_JSON},
   "files": ${FILES_JSON}
 }
 MANIFEST
@@ -797,6 +877,7 @@ _gray "  Version         : $MG_VERSION"
 _gray "  Nœuds attendus  : ${#NODES_EXPECTED[@]}"
 _gray "  Nœuds collectés : ${#NODES_COLLECTED[@]}"
 _gray "  Bases           : ${#DATABASES[@]}"
+_gray "  OS (L11.7)      : $([[ "$OS_COLLECTED" == "true" ]] && echo "collecté (os/)" || echo "non collecté — $OS_SKIP_REASON")"
 _gray "  Bundle          : $OUTPUT_DIR"
 
 # Gate : nœuds manquants → WARN (pas un trou silencieux)

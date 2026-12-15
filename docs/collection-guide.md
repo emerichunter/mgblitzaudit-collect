@@ -16,6 +16,7 @@
 | **TYPE** de mécanisme d'authentification (`SCRAM-SHA-256`, `X509`, etc.) | `storedKey`, `serverKey`, `salt`, `iterationCount` (jamais) |
 | Droits des utilisateurs (rôles) | Valeurs des champs `enum`/`pattern` dans les validators |
 | Configuration TLS et binding IP | Contenu des fichiers certificat |
+| Réglages OS de l'hôte (THP, swappiness, readahead, FS, NUMA, NTP, noyau) et **identifiant de nœud court** | Nom d'hôte complet, adresse IP, UUID/numéro de série de disque |
 | État de la réplication (lag, fenêtre d'oplog, write concern par défaut) | Logs d'application (`mongod.log` non lu par le collecteur standard) |
 
 > **Garantie écrite.** Le bundle est vérifiable par votre RSSI : le script `mg_collect.sh` est public (MIT), la vérification `battle-test.sh` échoue explicitement si un hash apparaît.
@@ -114,6 +115,82 @@ Le fichier est toujours écrit : sur un non-shardé il contient `{"_present": fa
 
 ---
 
+## 3 bis. Conformité OS Linux — `mg_os_collect.sh` (L11.7)
+
+MongoDB dépend autant du noyau que du serveur. Le collecteur OS est un script
+Bash séparé (`mg_os_collect.sh`), zéro-connaissance, qui écrit
+`os/os_<nœud>.json` dans le bundle. Il est aussi la brique réutilisable de la
+ligne SQL Server (mêmes fichiers, mêmes contrôles côté harnais).
+
+### Intégration automatique
+
+`mg_collect.sh` collecte l'OS **automatiquement** quand il lit l'hôte (pas de
+`--docker-container`) et que `/proc` est lisible. Options :
+
+| Option | Effet |
+|---|---|
+| (défaut) `auto` | collecte OS si `/proc/sys/kernel/osrelease` est lisible |
+| `--with-os` | force la collecte OS (y compris en mode `--docker-container`) |
+| `--no-os` | ne collecte pas l'OS |
+
+> **Constat en mode `--docker-container`.** Le collecteur s'exécute alors sur la
+> machine de l'analyste ; l'OS qu'il lit **n'est pas** celui du serveur Mongo
+> (souvent une image minimale). La collecte OS n'y est donc faite qu'avec
+> `--with-os` explicite, et le rapport mentionne l'hôte mesuré. Pour le serveur
+> réel, lancer `mg_os_collect.sh` **sur le nœud Mongo** puis copier
+> `os/os_<nœud>.json` dans le bundle avant `--manifest` (ou exécuter le
+> collecteur Mongo sur ce nœud).
+
+### Appel direct
+
+```bash
+# Collecte seule (écrit os/os_<nœud>.json, sans toucher au manifeste)
+bash mg_os_collect.sh --bundle BUNDLE_DIR [--data-dir /var/lib/mongodb]
+
+# Collecte + manifeste : ajoute la ligne os/ à SHA256SUMS et à manifest.files
+bash mg_os_collect.sh --bundle BUNDLE_DIR --manifest
+```
+
+- `--data-dir` : répertoire de données Mongo (déduit de `mongod --dbpath` ou de
+  `/etc/mongod.conf` s'il est omis). Il choisit le disque de readahead et la
+  ligne de montage.
+- `--node-id` : identifiant court (défaut : `sha256(hostname)[:8]`).
+- `--get-param` : alternative de lecture de la version Mongo (lecture seule
+  `mongosh`) quand aucune autre source n'est disponible.
+
+### Ce qui est écrit (et rien d'autre)
+
+| Clé | Contenu |
+|---|---|
+| `node_id` | 8 caractères hex, stables, jamais le hostname |
+| `kernel_release` | `uname -r` |
+| `thp.enabled` / `thp.defrag` | mode actif (`always`, `madvise`, `never`, `defer+madvise`) + ligne brute |
+| `swappiness` | `vm.swappiness` |
+| `devices[]` | nom de périphérique (`/dev/sda` sans numéro de série), `read_ahead_kb`, `rotational` |
+| `fs` | type, point de montage, options de montage, périphérique |
+| `numa` | nombre de nœuds en ligne, mode (`interleave`, `default`…), source |
+| `ntp` | méthode (chrony/ntpd), `synchronized`, état |
+| `mongo` | version `X.Y` lue dans `manifest.json` (jamais inventée) |
+
+**Garanties.** Aucun nom d'hôte complet, aucune adresse IP, aucun UUID, aucun
+secret. Une source illisible vaut `null` avec une raison : jamais une valeur
+inventée. Le collecteur OS n'échoue jamais la collecte Mongo.
+
+### Contrôles (famille `mongo_l117`)
+
+| ID | Contrôle | Règle |
+|---|---|---|
+| OS-M01 | THP mal réglées | Mongo ≤ 7.0 : `never` exigé ; Mongo ≥ 8.0 : `always` ou `defer+madvise` exigé (**polarité inversée**) |
+| OS-M02 | swappiness | `vm.swappiness > 1` = finding |
+| OS-M03 | readahead | `> 256 Ko` = finding ; la recommandation 8.0 (8 Ko) est signalée dans la preuve sans FAIL |
+| OS-M04 | NTP | horloge non synchronisée (`synchronized=false`) |
+| OS-M05 | NUMA | ≥ 2 nœuds NUMA et mode `default` (sans interleave) |
+
+Sans dossier `os/`, les cinq contrôles rendent un **NA famille motivé** et ne
+déplacent pas le décompte de référence du bundle (13/0/2, 8/0/11, 12/0/3).
+
+---
+
 ## 4. Vérification du bundle
 
 ```bash
@@ -148,7 +225,9 @@ mg_audit_MG80_20260510_143022/
   security_snapshot.json   users (TYPE de hash), roles, TLS, bindIp
   catalog_db_<base>.json   collections, index, validators, $collStats
   stat_db_<base>.json      $indexStats, profiling, compteurs
-  SHA256SUMS             empreintes vérifiables
+  os/os_<nœud>.json        réglages OS Linux (L11.7) — présent seulement si
+                           mg_os_collect.sh a tourné, manifesté et hashé
+  SHA256SUMS             empreintes vérifiables (os/ inclus)
 ```
 
 ---

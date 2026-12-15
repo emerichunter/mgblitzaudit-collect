@@ -12,3 +12,4 @@ tests/mongo/expected.json
 tests/run-findings-tests.sh
 kit.files
 kit.name
+mg_os_collect.sh

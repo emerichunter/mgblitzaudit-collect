@@ -54,6 +54,17 @@ cluster (through `mongos`).
   date) is replaced server-side by `?` before it leaves the node; never a
   predicate value and never a document.
 
+- **OS settings** (`mg_os_collect.sh`, L11.7): per-host Linux snapshot written
+  as `os/os_<node>.json` — Transparent Huge Pages (`enabled`/`defrag` modes),
+  `vm.swappiness`, data-device readahead, filesystem and mount options, NUMA
+  (online nodes, mode), clock synchronisation (chrony/ntp) and kernel release.
+  The MongoDB version is read from the bundle manifest. The file is hashed in
+  `SHA256SUMS` and listed in `manifest.json`. The node id is the first 8 hex
+  characters of `sha256(hostname)`: the full hostname, any IP and any secret
+  never leave the host. Collection runs automatically when `mg_collect.sh`
+  reads the host itself (`/proc` readable) and not through
+  `--docker-container`; `--with-os` forces it, `--no-os` disables it.
+
 ## What does not leave the server
 
 Documents, filter predicates, user passwords and password hashes. Query shapes
@@ -125,7 +136,17 @@ python3 tests/mongo/check_findings.py --bundle /path/to/bundle \
 # L11.5 : prove each advanced WiredTiger / PSA control flips on a corrupted
 # bundle (harness == engine). Needs a healthy seeded bundle.
 python3 tests/mongo/proof-l115-corruption.py --bundle /path/to/bundle
+
+# L11.7 : OS collector and OS control flips (harness == engine). The bundle
+# must carry an os/ folder (run mg_os_collect.sh --manifest first).
+bash mg_os_collect.sh --bundle /path/to/bundle --manifest
+python3 tests/mongo/proof-l117-os-corruption.py --bundle /path/to/bundle
 ```
+
+The `mongo_l117` control family (OS settings: THP per version, swappiness,
+readahead, NTP, NUMA) renders a motivated `NA famille` — counted out of the
+reference counters, like every bundle without an `os/` folder — and a real
+verdict otherwise.
 
 The test fixtures are `tests/mongo/seed-ALL.js` (replica set) and
 `tests/mongo/seed-sharded.js` (sharded cluster). The `mongo_l115` control family
