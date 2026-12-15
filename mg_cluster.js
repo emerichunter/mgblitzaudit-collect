@@ -12,6 +12,7 @@ const result = {
   rs_status: null,
   rs_conf: null,
   replication_info: null,
+  flow_control: null,
   default_rw_concern: null,
   sharding: { present: false, _reason: "non shardé ou non détecté" },
   oplog: null
@@ -103,8 +104,22 @@ if (result.topology === "replica_set") {
         electionTimeoutMillis: rsc.settings ? rsc.settings.electionTimeoutMillis : null,
         catchUpTimeoutMillis: rsc.settings ? rsc.settings.catchUpTimeoutMillis : null,
         getLastErrorModes: rsc.settings ? (rsc.settings.getLastErrorModes || {}) : {},
-        getLastErrorDefaults: rsc.settings ? (rsc.settings.getLastErrorDefaults || {}) : {}
-      }
+        getLastErrorDefaults: rsc.settings ? (rsc.settings.getLastErrorDefaults || {}) : {},
+        // L11.5 : contrainte de durabilité majeure. Un replica set PSA
+        // (Primary-Secondary-Arbiter) est risqué notamment quand cette valeur
+        // est false : une écriture w:majority peut alors être acquittée sans
+        // journalisation durable et être perdue en cas de bascule.
+        writeConcernMajorityJournalDefault: rsc.settings
+          ? (rsc.settings.writeConcernMajorityJournalDefault !== undefined
+              ? rsc.settings.writeConcernMajorityJournalDefault : null)
+          : null
+      },
+      // Synthèse topologie pour le contrôle PSA : membres arbitres et compte.
+      arbiters: (rsc.members || [])
+        .filter(m => m.arbiterOnly === true)
+        .map(m => ({ id: m._id, host: m.host })),
+      arbiter_count: (rsc.members || []).filter(m => m.arbiterOnly === true).length,
+      data_bearing_count: (rsc.members || []).filter(m => m.arbiterOnly !== true).length
     };
   } catch (e) {
     result.rs_conf = { _present: false, _reason: e.message };
@@ -125,6 +140,68 @@ try {
   };
 } catch (e) {
   result.oplog = { _present: false, _reason: e.message };
+}
+
+// --- 4b. printReplicationInfo / flow control (L11.5) -----------------------
+// Le flow control est un mécanisme interne de MongoDB 4.2+ : quand un
+// secondaire prend du retard (majority commit point en retard), le primaire
+// ralentit les écritures. `isLagged` vrai de manière soutenue est le signal
+// que l'on cherche. Sur un non primaire, la mesure reste informative.
+try {
+  const ss = db.adminCommand({ serverStatus: 1 });
+  const fc = ss.flowControl;
+  if (fc) {
+    result.flow_control = {
+      enabled: fc.enabled !== undefined ? fc.enabled : null,
+      targetRateLimit: fc.targetRateLimit !== undefined ? fc.targetRateLimit : null,
+      isLagged: fc.isLagged !== undefined ? fc.isLagged : null,
+      isLaggedCount: fc.isLaggedCount !== undefined ? fc.isLaggedCount : null,
+      isLaggedTimeMicros: fc.isLaggedTimeMicros !== undefined ? fc.isLaggedTimeMicros : null,
+      timeAcquiringMicros: fc.timeAcquiringMicros !== undefined ? fc.timeAcquiringMicros : null,
+      locksPerKiloOp: fc.locksPerKiloOp !== undefined ? fc.locksPerKiloOp : null,
+      sustainerRate: fc.sustainerRate !== undefined ? fc.sustainerRate : null,
+      _note: "flow control : le primaire ralentit les écritures quand le "
+           + "majority commit point prend du retard (estimation, pas un lag exact)"
+    };
+  } else {
+    result.flow_control = {
+      _present: false,
+      _reason: "serverStatus.flowControl absent (non replica set, ou version < 4.2)"
+    };
+  }
+} catch (e) {
+  result.flow_control = { _present: false, _reason: e.message };
+}
+
+// --- 4c. Réplication : lag dérivé du majority commit point (L11.5) ---------
+// printReplicationInfo()/rs.printSecondaryReplicationInfo() ne fournit que des
+// chaînes ; on dérive du rs.status un lag par membre en secondes, et on
+// collecte l'oplog (tFirst/tLast) déjà lu plus haut.
+try {
+  const rss = typeof rs !== "undefined" && rs.status ? rs.status() : null;
+  if (rss && rss.members) {
+    const primary = rss.members.find(m => m.stateStr === "PRIMARY");
+    const primaryTime = primary && primary.optimeDate
+      ? new Date(primary.optimeDate).getTime() : null;
+    result.replication_info = {
+      set: rss.set,
+      term: rss.term,
+      members: rss.members.map(m => ({
+        name: m.name,
+        state: m.stateStr,
+        health: m.health,
+        optimeDate: m.optimeDate,
+        lag_seconds: (primaryTime !== null && m.optimeDate &&
+          m.stateStr === "SECONDARY")
+            ? Math.round((primaryTime - new Date(m.optimeDate).getTime()) / 1000)
+            : null
+      }))
+    };
+  } else {
+    result.replication_info = { _present: false, _reason: "rs.status indisponible" };
+  }
+} catch (e) {
+  result.replication_info = { _present: false, _reason: e.message };
 }
 
 // --- 5. defaultRWConcern ---------------------------------------------------

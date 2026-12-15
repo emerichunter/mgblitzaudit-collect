@@ -368,28 +368,110 @@ const gpResult = db.adminCommand({getParameter: 1,
 // Nettoyage zero-knowledge : supprimer les métriques de session applicatives
 // (ss.wiredTiger.session, ss.repl.network.getmores contient des données sensibles potentielles)
 // On garde les blocs métriques moteur uniquement.
+//
+// L11.5 : on conserve en plus les blocs WiredTiger nécessaires au diagnostic
+// History Store / dhandles / fichiers ouverts / capacité. Ces blocs ne portent
+// aucune donnée de ligne : uniquement des compteurs et tailles.
 const safeWt = ss.wiredTiger ? {
   cache: ss.wiredTiger.cache,
   concurrentTransactions: ss.wiredTiger.concurrentTransactions || null,
-  log: ss.wiredTiger.log
+  log: ss.wiredTiger.log,
+  // Taille on-disk du History Store (uri statistics:file:WiredTigerHS.wt) et
+  // son compteur d'activité — absent avant MongoDB 6.0, d'où le test.
+  historyStorageStats: ss.wiredTiger.historyStorageStats || null,
+  capacity: ss.wiredTiger.capacity || null,
+  dataHandle: ss.wiredTiger["data-handle"] || null,
+  connection: ss.wiredTiger.connection || null
 } : null;
+
+// Blocs calculés côté serveur pour les contrôles L11.5. On lit à l'exécution
+// chaque clé avec un défaut null : une clé absente d'une version ne casse pas
+// la section (elle vaut simplement null, le contrôle rend un NA motivé).
+const cache = (ss.wiredTiger && ss.wiredTiger.cache) || {};
+const historyStats = (ss.wiredTiger && ss.wiredTiger.historyStorageStats) || null;
+const blockManager = historyStats ? historyStats["block-manager"] : null;
+
+// Le cache WT expose une surface de surveillance calculée :
+//  - dirty ratio  = tracked dirty bytes / bytes currently in the cache
+//  - évictions déclenchées par les threads applicatifs (pression cache)
+//  - opérations ayant expiré faute de place dans le cache
+const cacheUsedBytes = cache["bytes currently in the cache"];
+const cacheDirtyBytes = cache["tracked dirty bytes in the cache"];
+const hasHistoryStoreSize = blockManager &&
+  typeof blockManager["file size in bytes"] === "number";
+const wiredTigerExtras = {
+  // History Store : taille on-disk (fichier WiredTigerHS.wt) et empreinte en
+  // cache. `history_store_on_disk_bytes` provient de block-manager ; le
+  // compteur de cache est exposé par wiredTiger.cache.
+  history_store_on_disk_bytes: hasHistoryStoreSize
+    ? blockManager["file size in bytes"] : null,
+  history_store_cache_bytes:
+    cache["bytes belonging to the history store table in the cache"] !== undefined
+      ? cache["bytes belonging to the history store table in the cache"] : null,
+  history_store_pages_requested: cache["pages requested from the history store"],
+  history_store_table_on_disk_size: cache["history store table on-disk size"],
+  // Dirty ratio : octets sales / octets en cache.
+  dirty_bytes: cacheDirtyBytes,
+  used_bytes: cacheUsedBytes,
+  maximum_bytes_configured: cache["maximum bytes configured"],
+  dirty_ratio: (typeof cacheDirtyBytes === "number" &&
+    typeof cacheUsedBytes === "number" && cacheUsedBytes > 0)
+    ? cacheDirtyBytes / cacheUsedBytes : null,
+  // Évictions déclenchées par les threads applicatifs (pression cache) : un
+  // compteur qui monte signale que le cache est trop petit pour le working set.
+  application_eviction_attempts:
+    cache["page evict attempts by application threads"] !== undefined
+      ? cache["page evict attempts by application threads"] : null,
+  application_modified_eviction_attempts:
+    cache["modified page evict attempts by application threads"] !== undefined
+      ? cache["modified page evict attempts by application threads"] : null,
+  application_thread_evict_time_usecs:
+    cache["application thread time evicting (usecs)"] !== undefined
+      ? cache["application thread time evicting (usecs)"] : null,
+  // Opérations expirées faute de place dans le cache (signal fort).
+  operations_timed_out_waiting_for_space_in_cache:
+    cache["operations timed out waiting for space in cache"] !== undefined
+      ? cache["operations timed out waiting for space in cache"] : null,
+  // Fichiers ouverts et dhandles actifs.
+  files_currently_open: (ss.wiredTiger && ss.wiredTiger.connection &&
+    ss.wiredTiger.connection["files currently open"] !== undefined)
+      ? ss.wiredTiger.connection["files currently open"] : null,
+  dhandles_removed_from_hash_list: (ss.wiredTiger &&
+    ss.wiredTiger["data-handle"] &&
+    ss.wiredTiger["data-handle"]["connection sweep dhandles removed from hash list"] !== undefined)
+      ? ss.wiredTiger["data-handle"]["connection sweep dhandles removed from hash list"] : null,
+  dhandles_closed: (ss.wiredTiger && ss.wiredTiger["data-handle"] &&
+    ss.wiredTiger["data-handle"]["connection sweep dhandles closed"] !== undefined)
+      ? ss.wiredTiger["data-handle"]["connection sweep dhandles closed"] : null
+};
 
 // Tickets : MongoDB 8.x les expose sous queues.execution{read,write} ;
 // les versions antérieures sous wiredTiger.concurrentTransactions.
-// On sonde à l'exécution au lieu de coder une version en dur.
+// On sonde à l'exécution au lieu de coder une version en dur. L11.5 ajoute la
+// file d'attente (queueLength) et le temps passé en file (totalTimeQueuedMicros)
+// des files normales et exemptées : c'est le vrai signal de congestion des
+// tickets (available=0 seul peut être un état transitoire sain).
+function ticketQueueStats(branch) {
+  if (!branch) return null;
+  const normal = branch.normalPriority || null;
+  const exempt = branch.exempt || null;
+  return {
+    available: branch.available !== undefined ? branch.available : null,
+    out: branch.out !== undefined ? branch.out : null,
+    totalTickets: branch.totalTickets !== undefined ? branch.totalTickets : null,
+    queueLength: normal && normal.queueLength !== undefined ? normal.queueLength : null,
+    totalTimeQueuedMicros:
+      normal && normal.totalTimeQueuedMicros !== undefined ? normal.totalTimeQueuedMicros : null,
+    exemptQueueLength: exempt && exempt.queueLength !== undefined ? exempt.queueLength : null,
+    exemptTotalTimeQueuedMicros:
+      exempt && exempt.totalTimeQueuedMicros !== undefined ? exempt.totalTimeQueuedMicros : null
+  };
+}
 const execQ = ss.queues && ss.queues.execution ? ss.queues.execution : null;
 const tickets = execQ ? {
   source: "queues.execution",
-  read: {
-    available: execQ.read ? execQ.read.available : null,
-    out: execQ.read ? execQ.read.out : null,
-    totalTickets: execQ.read ? execQ.read.totalTickets : null
-  },
-  write: {
-    available: execQ.write ? execQ.write.available : null,
-    out: execQ.write ? execQ.write.out : null,
-    totalTickets: execQ.write ? execQ.write.totalTickets : null
-  }
+  read: ticketQueueStats(execQ.read),
+  write: ticketQueueStats(execQ.write)
 } : (ss.wiredTiger && ss.wiredTiger.concurrentTransactions ? {
   source: "wiredTiger.concurrentTransactions",
   read: ss.wiredTiger.concurrentTransactions.read,
@@ -409,6 +491,8 @@ print(JSON.stringify({
   globalLock: ss.globalLock,
   locks: ss.locks,
   wiredTiger: safeWt,
+  wiredTigerExtras: wiredTigerExtras,
+  flowControl: ss.flowControl || null,
   tickets: tickets,
   storageEngine: ss.storageEngine,
   mem: ss.mem,

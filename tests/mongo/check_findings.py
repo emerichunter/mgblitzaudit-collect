@@ -37,6 +37,32 @@ SHARD_IMBALANCE_MIN_DELTA = 2
 SHARD_IMBALANCE_MIN_RATIO = 0.30
 SHARDING_SYSTEM_PREFIXES = ("config.", "admin.", "local.")
 
+# --- L11.5 — WiredTiger History Store, cache applicatif, tickets, topologie PSA
+# Seuils documentés (docs/COVERAGE.md, docs/report-schema.md).
+# History Store qui gonfle : fichier WiredTigerHS.wt >= 1 Gio, ou empreinte du
+# HS en cache >= 25 % de la capacité du cache (le HS évince alors le working set).
+HS_BLOAT_BYTES = 1024 * 1024 * 1024         # 1 Gio on-disk
+HS_CACHE_RATIO = 0.25                        # part du cache occupée par le HS
+# Cache applicatif insuffisant : les threads applicatifs font eux-mêmes des
+# évictions sous pression (au-delà d'un seuil cumulé) OU des opérations ont
+# expiré faute de place dans le cache (signal non ambigu, seuil 1).
+APP_EVICTION_THRESHOLD = 1000               # tentatives d'éviction applicatives
+CACHE_TIMEOUT_THRESHOLD = 1                 # opérations expirées faute de place
+# Tickets réellement congestionnés : file d'attente observée non nulle (le
+# snapshot courant) OU temps cumulé passé en file >= 1 s (1000000 µs). Une
+# valeur `available=0` seule n'est PAS retenue (état transitoire sain).
+TICKET_QUEUE_MIN = 1                        # queueLength > 0
+TICKET_QUEUED_MICROS_THRESHOLD = 1_000_000  # 1 s cumulée en file d'attente
+# Topologie PSA (Primary-Secondary-Arbiter) : risque dès qu'un membre arbitre
+# est déclaré dans rs.conf. L'arbitre ne détient aucune donnée et n'entre pas
+# dans le calcul du majority durable.
+PSA_ARBITER_MIN = 1
+# Famille conditionnelle L11.5 : un contrôle de cette famille qui renvoie NA
+# (section source absente d'un bundle antérieur) est compté dans un seau
+# « NA famille » séparé, sans déplacer le décompte de référence des bundles
+# déjà validés (13/0/2, 8/0/11, 12/0/3).
+L115_FAMILY = "mongo_l115"
+
 
 def load_json(bundle, relative):
     """Charge un JSON du bundle, BOM toléré. Renvoie (données, erreur)."""
@@ -830,6 +856,202 @@ def check_shard_m04(bundle):
     return False, detail
 
 
+def wired_tiger_extras(bundle):
+    """Itère (nom_fichier, extras) sur les node_*.json portant wiredTigerExtras.
+
+    Renvoie une liste de tuples ; vide si aucun nœud ne porte le bloc (bundle
+    antérieur à L11.5).
+    """
+    out = []
+    for name, data in node_entries(bundle):
+        extras = data.get("wiredTigerExtras")
+        if isinstance(extras, dict):
+            out.append((name, extras))
+    return out
+
+
+def check_stab_m04(bundle):
+    """STAB-M04 : History Store qui gonfle (fichier WiredTigerHS.wt ou cache).
+
+    Le History Store conserve les versions MVCC : quand il gonfle, il consomme
+    disque et évince le working set du cache. Seuil : taille on-disk >= 1 Gio,
+    ou empreinte en cache >= 25 % de la capacité du cache. NA motivé si le
+    bloc wiredTigerExtras est absent du bundle (collecte antérieure à L11.5).
+    """
+    entries = wired_tiger_extras(bundle)
+    if not entries:
+        return None, (
+            "wiredTigerExtras absent du bundle "
+            "(collecte antérieure à L11.5 — History Store non mesuré)"
+        )
+    best = None
+    observed = None
+    for name, extras in entries:
+        disk = as_int(extras.get("history_store_on_disk_bytes"))
+        cache_hs = as_int(extras.get("history_store_cache_bytes"))
+        used = as_int(extras.get("used_bytes"))
+        maximum = as_int(extras.get("maximum_bytes_configured"))
+        cache_ratio = None
+        if cache_hs is not None and maximum:
+            cache_ratio = cache_hs / maximum
+        candidate = (disk, cache_ratio, cache_hs, used, name)
+        if observed is None or (disk or 0) > (observed[0] or 0):
+            observed = candidate
+        bloated = (disk is not None and disk >= HS_BLOAT_BYTES) or (
+            cache_ratio is not None and cache_ratio >= HS_CACHE_RATIO
+        )
+        if bloated:
+            best = candidate
+            break
+    if best is not None:
+        disk, cache_ratio, cache_hs, used, name = best
+        parts = []
+        if disk is not None:
+            parts.append(f"HS on-disk={disk} o")
+        if cache_ratio is not None:
+            parts.append(f"HS cache={cache_hs} o ({cache_ratio * 100:.1f} % du cache)")
+        return True, f"{name} : " + ", ".join(parts)
+    if observed is None:
+        return None, "History Store non mesurable (wiredTigerExtras vide)"
+    disk, cache_ratio, cache_hs, used, name = observed
+    detail = f"HS on-disk={disk if disk is not None else '?'} o"
+    if cache_ratio is not None:
+        detail += f", HS cache={cache_hs} o ({cache_ratio * 100:.1f} % du cache)"
+    return None, (
+        f"{name} : {detail} — sous les seuils "
+        f"({HS_BLOAT_BYTES} o on-disk, {int(HS_CACHE_RATIO * 100)} % du cache)"
+    )
+
+
+def check_perf_m10(bundle):
+    """PERF-M10 : cache WiredTiger applicatif insuffisant.
+
+    Signal : évictions déclenchées par les threads applicatifs (le cache est
+    trop petit pour le working set, les lectures/écritures évincencent) OU
+    opérations expirées faute de place dans le cache. NA motivé si le bloc
+    wiredTigerExtras est absent.
+    """
+    entries = wired_tiger_extras(bundle)
+    if not entries:
+        return None, (
+            "wiredTigerExtras absent du bundle "
+            "(collecte antérieure à L11.5 — pression cache non mesurée)"
+        )
+    hits = []
+    observed = None
+    for name, extras in entries:
+        attempts = as_int(extras.get("application_eviction_attempts")) or 0
+        mod_attempts = as_int(extras.get("application_modified_eviction_attempts")) or 0
+        timed_out = as_int(extras.get("operations_timed_out_waiting_for_space_in_cache")) or 0
+        candidate = (attempts, mod_attempts, timed_out, name)
+        if observed is None or attempts + mod_attempts > observed[0] + observed[1]:
+            observed = candidate
+        if attempts >= APP_EVICTION_THRESHOLD or mod_attempts >= APP_EVICTION_THRESHOLD \
+                or timed_out >= CACHE_TIMEOUT_THRESHOLD:
+            hits.append(
+                f"{name} (évictions applicatives={attempts}, modifiées={mod_attempts}, "
+                f"expirations cache={timed_out})"
+            )
+    if hits:
+        return True, "; ".join(hits[:3])
+    if observed is None:
+        return None, "pression cache non mesurable (wiredTigerExtras vide)"
+    attempts, mod_attempts, timed_out, name = observed
+    return None, (
+        f"{name} : évictions applicatives={attempts}, modifiées={mod_attempts}, "
+        f"expirations cache={timed_out} — sous les seuils "
+        f"({APP_EVICTION_THRESHOLD} évictions, {CACHE_TIMEOUT_THRESHOLD} expiration)"
+    )
+
+
+def check_perf_m11(bundle):
+    """PERF-M11 : tickets WiredTiger réellement congestionnés.
+
+    Signal : une file d'attente (queueLength > 0) observée sur les files
+    normales ou exemptées, OU un temps cumulé passé en file >= 1 s. Un
+    `available=0` seul n'est PAS retenu (état transitoire), ce qui évite les
+    faux positifs. NA motivé si le bloc tickets est absent.
+    """
+    best = None
+    observed = []
+    for name, data in node_entries(bundle):
+        tickets = data.get("tickets")
+        if not isinstance(tickets, dict):
+            continue
+        for branch in ("read", "write"):
+            info = tickets.get(branch)
+            if not isinstance(info, dict):
+                continue
+            qlen = as_int(info.get("queueLength")) or 0
+            exempt_qlen = as_int(info.get("exemptQueueLength")) or 0
+            queued = as_int(info.get("totalTimeQueuedMicros")) or 0
+            exempt_queued = as_int(info.get("exemptTotalTimeQueuedMicros")) or 0
+            observed.append((name, branch, qlen, queued))
+            congested = (
+                qlen >= TICKET_QUEUE_MIN
+                or exempt_qlen >= TICKET_QUEUE_MIN
+                or queued >= TICKET_QUEUED_MICROS_THRESHOLD
+                or exempt_queued >= TICKET_QUEUED_MICROS_THRESHOLD
+            )
+            if congested:
+                best = (
+                    f"{name} {branch} : queueLength={qlen}, "
+                    f"totalTimeQueuedMicros={queued}"
+                )
+                break
+        if best:
+            break
+    if not observed:
+        return None, (
+            "bloc tickets absent du bundle "
+            "(collecte antérieure à L11.5 — files d'attente non mesurées)"
+        )
+    if best:
+        return True, best
+    name, branch, qlen, queued = observed[0]
+    return None, (
+        f"aucune file congestionnée (ex. {name} {branch} : queueLength={qlen}, "
+        f"totalTimeQueuedMicros={queued}) — seuils "
+        f"queueLength >= {TICKET_QUEUE_MIN}, {TICKET_QUEUED_MICROS_THRESHOLD} µs"
+    )
+
+
+def check_stab_m05(bundle):
+    """STAB-M05 : topologie PSA (Primary-Secondary-Arbiter) risquée.
+
+    Un membre arbitre (arbiterOnly=true) dans rs.conf rend la topologie PSA :
+    l'arbitre ne détient aucune donnée et le `majority` ne vaut plus qu'un
+    nœud de données au lieu de deux, ce qui rapproche le point de bascule du
+    risk de rollback. Contrôle de détection, NA motivé si rs_conf est absent
+    (standalone ou cluster shardé, ou collecte antérieure à L11.5).
+    """
+    data, err = load_json(bundle, "cluster_snapshot.json")
+    if err:
+        return None, err
+    rs_conf = data.get("rs_conf") if isinstance(data, dict) else None
+    if not isinstance(rs_conf, dict) or rs_conf.get("_present") is False:
+        return None, "cluster_snapshot.rs_conf absent (non replica set ou bundle antérieur)"
+    arbiter_count = as_int(rs_conf.get("arbiter_count"))
+    if arbiter_count is None:
+        members = rs_conf.get("members") or []
+        arbiter_count = len([
+            m for m in members
+            if isinstance(m, dict) and m.get("arbiterOnly") is True
+        ])
+    data_bearing = as_int(rs_conf.get("data_bearing_count"))
+    wcj = (rs_conf.get("settings") or {}).get("writeConcernMajorityJournalDefault")
+    if arbiter_count >= PSA_ARBITER_MIN:
+        return True, (
+            f"topologie PSA : {arbiter_count} arbitre(s) déclaré(s) dans rs.conf "
+            f"(membres porteurs de données={data_bearing}, "
+            f"writeConcernMajorityJournalDefault={wcj})"
+        )
+    return None, (
+        f"aucun arbitre (membres porteurs de données={data_bearing}, "
+        f"writeConcernMajorityJournalDefault={wcj}) — topologie non PSA"
+    )
+
+
 CHECKS = {
     "SHARD-M01": check_shard_m01,
     "SHARD-M02": check_shard_m02,
@@ -844,9 +1066,13 @@ CHECKS = {
     "PERF-M07": check_perf_m07,
     "PERF-M08": check_perf_m08,
     "PERF-M09": check_perf_m09,
+    "PERF-M10": check_perf_m10,
+    "PERF-M11": check_perf_m11,
     "STAB-M01": check_stab_m01,
     "STAB-M02": check_stab_m02,
     "STAB-M03": check_stab_m03,
+    "STAB-M04": check_stab_m04,
+    "STAB-M05": check_stab_m05,
     "SEC-M01": check_sec_m01,
     "SEC-M02": check_sec_m02,
     "SEC-M03": check_sec_m03,
@@ -896,6 +1122,7 @@ def main(argv=None):
     controls = read_expected(args.expected)
     passed = failed = skipped = 0
     offscope = 0
+    famille_na = 0
     failures = []
     sharded = bundle_is_sharded(bundle)
 
@@ -906,7 +1133,7 @@ def main(argv=None):
         print(f"  Expected: {args.expected}")
         print()
 
-    for check_id, _famille, status, description in controls:
+    for check_id, famille, status, description in controls:
         if status == "NA":
             skipped += 1
             if not args.quiet:
@@ -933,6 +1160,19 @@ def main(argv=None):
             continue
 
         found, detail = check(bundle)
+
+        # Contrôles de la famille conditionnelle L11.5 (History Store, cache
+        # applicatif, tickets, PSA) : quand leur section source est absente d'un
+        # bundle antérieur, le contrôle renvoie NA. Ce NA va dans un seau
+        # « NA famille » séparé et ne déplace PAS le décompte de référence des
+        # bundles déjà validés (13/0/2, 8/0/11, 12/0/3). Un PASS/FAIL, lui,
+        # compte normalement.
+        if famille == L115_FAMILY and found is None:
+            famille_na += 1
+            if not args.quiet:
+                print(f"  SKIP  {check_id} : {description} — NA famille ({detail})")
+            continue
+
         if found is None:
             skipped += 1
             if not args.quiet:
@@ -950,6 +1190,11 @@ def main(argv=None):
 
     print()
     print(f"  {passed} passés, {failed} échoués, {skipped} ignorés")
+    if famille_na:
+        print(
+            f"  ({famille_na} contrôle(s) L11.5 NA famille — section source "
+            "absente de ce bundle, hors décompte de référence)"
+        )
     if offscope:
         print(
             f"  ({offscope} contrôle(s) SHARD-* non applicable(s) sur cette "

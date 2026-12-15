@@ -32,3 +32,12 @@ SHARD-M01	sharding	PASS	Chunks jumbo présents (config.chunks.jumbo:true)
 SHARD-M02	sharding	PASS	Clé de shard simple non unique et non hashed (clé faible)
 SHARD-M03	sharding	PASS	Chunks déséquilibrés entre shards (écart > 2 et >= 30 % du total)
 SHARD-M04	sharding	PASS	Balancer inactif alors que des chunks sont déséquilibrés
+# L11.5 — famille conditionnelle mongo_l115 : ces contrôles lisent des sections
+# ajoutées par L11.5 (wiredTigerExtras, tickets étendus, rs_conf arbitres). Sur
+# un bundle antérieur, leur section est absente et le contrôle renvoie NA : le
+# NA va dans un seau « NA famille » séparé et NE DÉPLACE PAS le décompte de
+# référence 13/0/2. Un PASS/FAIL compte normalement.
+PERF-M10	mongo_l115	PASS	Cache WiredTiger applicatif insuffisant (évictions applicatives / opérations expirées faute de place)
+PERF-M11	mongo_l115	PASS	Tickets réellement congestionnés (queueLength > 0 ou temps en file >= 1 s)
+STAB-M04	mongo_l115	PASS	History Store qui gonfle (WiredTigerHS.wt >= 1 Gio ou HS en cache >= 25 %)
+STAB-M05	mongo_l115	PASS	Topologie PSA risquée (arbitre déclaré dans rs.conf)

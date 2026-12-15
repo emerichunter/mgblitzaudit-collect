@@ -17,6 +17,14 @@ cluster (through `mongos`).
   scans.
 - **Statistics**: `serverStatus` (WiredTiger cache, queues, tickets), oplog
   window, replication lag.
+- **Advanced WiredTiger** (per node): History Store on-disk size
+  (`WiredTigerHS.wt` via `wiredTiger.historyStorageStats`), History Store cache
+  footprint, dirty ratio, application-thread evictions, operations timed out
+  waiting for cache space, open files and dhandles; extended WiredTiger tickets
+  with `queueLength` and `totalTimeQueuedMicros`; `flowControl`
+  (`isLagged`, `isLaggedCount`); per-member replication lag. The replica set
+  configuration carries the arbiter list, `data_bearing_count` and
+  `writeConcernMajorityJournalDefault` for PSA topology assessment.
 - **Security snapshot**: `authorizationEnabled` read from the server, users
   with their database and role names, TLS settings, `bindIp`, audit log
   configuration, JavaScript execution, localhost auth bypass. Credential blocks
@@ -99,10 +107,17 @@ bash tests/battle-test.sh /path/to/bundle
 python3 tests/mongo/check_findings.py --bundle /path/to/bundle
 python3 tests/mongo/check_findings.py --bundle /path/to/bundle \
   --expected tests/mongo/expected-auth.tsv   # authenticated fixture
+
+# L11.5 : prove each advanced WiredTiger / PSA control flips on a corrupted
+# bundle (harness == engine). Needs a healthy seeded bundle.
+python3 tests/mongo/proof-l115-corruption.py --bundle /path/to/bundle
 ```
 
 The test fixtures are `tests/mongo/seed-ALL.js` (replica set) and
-`tests/mongo/seed-sharded.js` (sharded cluster).
+`tests/mongo/seed-sharded.js` (sharded cluster). The `mongo_l115` control family
+(History Store, application cache, tickets, PSA topology) renders a motivated
+`NA famille` — counted out of the reference counters — on a bundle predating
+L11.5 and a real verdict otherwise.
 
 ## License
 
