@@ -80,7 +80,7 @@ the bundle, the manifest, `SHA256SUMS` or a file name.
 
 ## Requirements
 
-- MongoDB 6.0, 7.0 or 8.0.
+- MongoDB 6.0, 7.0, 8.0 or 9.0.
 - `mongosh` on the machine running the collector, or inside the container when
   using the Docker option.
 - `bash` 4+ and `python3` for the manifest.
@@ -116,11 +116,15 @@ access.
 | MongoDB 6.0 | Validated live | Commands exist; matrix to replay |
 | MongoDB 7.0 | Validated live | Commands exist; matrix to replay |
 | MongoDB 8.0 | Validated live | Validated live (8.0.40) |
+| MongoDB 9.0 | Validated live (9.0.2) | Validated live (9.0.2) |
 
-Authentication (keyfile-protected replica set) was validated live on 6.0, 7.0 and
-8.0 (`12 passés / 0 échoué / 3 ignorés` on each).
+Replica set `13 passés / 0 échoué / 2 ignorés`, sharded `13 / 0 / 11`.
 
-The sharded path is validated live on **8.0.40 only**. The administrative
+Authentication (keyfile-protected replica set) was validated live on 6.0, 7.0,
+8.0 and 9.0 (`14 passés / 0 échoué / 4 ignorés` on 9.0.2 : the L11.6 controls
+report for real instead of `NA famille` on this build).
+
+The sharded path is validated live on **8.0.40 and 9.0.2**. The administrative
 commands it relies on (`config.shards`, `config.collections`,
 `config.chunks`, `balancerStatus`, `$collStats`) exist on 6.0 and 7.0, but the
 sharded 6.0 / 7.0 matrix has **not** been replayed yet (the version images have
