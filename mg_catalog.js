@@ -184,6 +184,13 @@ for (const ci of collInfos) {
     }
 
     // $collStats
+    // L11.9 : sur une collection Time Series vue via mongos (MongoDB 9.0),
+    // l'agrégat peut revenir sans bloc storageStats ou avec des compteurs
+    // incomplets. On lance les deux sources ($collStats et le repli `collStats`)
+    // et on complète champ par champ ce que $collStats n'a pas mesuré. Aucune
+    // valeur n'est inventée : `_stats_source` dit d'où viennent les nombres.
+    let cs = null;
+    let rawCs = null;
     try {
       const pipeline = [
         {
@@ -195,35 +202,65 @@ for (const ci of collInfos) {
         }
       ];
       const csArr = targetDb.getCollection(ci.name).aggregate(pipeline).toArray();
-      if (csArr.length > 0) {
-        const cs = csArr[0];
+      if (csArr.length > 0 && csArr[0].storageStats) cs = csArr[0];
+    } catch (e) {
+      coll._collstats_error = e.message;
+    }
+    try {
+      const raw = targetDb.runCommand({ collStats: ci.name, scale: 1 });
+      if (raw && raw.ok === 1 && (raw.storageSize !== undefined || raw.size !== undefined)) {
+        rawCs = raw;
+      }
+    } catch (e) {
+      coll._collstats_error = rawCs ? coll._collstats_error : e.message;
+    }
+    if (!cs && !rawCs) {
+      coll.coll_stats = {
+        _present: false,
+        _reason: "statistiques indisponibles ($collStats et collStats muets)"
+      };
+    } else {
+        // Merge : $collStats prime (block-manager, cache), le repli comble
+        // les champs absents (storageSize, count, timeseries, shards.Par.
+        const primary = (cs && cs.storageStats) || {};
+        const fallback = rawCs || {};
+        const pick = (k) => primary[k] !== undefined ? primary[k] : fallback[k];
+        coll._stats_source = (cs && rawCs) ? "$collStats+collStats"
+          : (cs ? "$collStats" : "collStats");
         coll.coll_stats = {
-          count: cs.count ? cs.count.count : null,
-          storageStats: cs.storageStats ? {
-            size: cs.storageStats.size,
-            count: cs.storageStats.count,
-            avgObjSize: cs.storageStats.avgObjSize,
-            storageSize: cs.storageStats.storageSize,
-            totalIndexSize: cs.storageStats.totalIndexSize,
-            indexSizes: cs.storageStats.indexSizes,
-            nindexes: cs.storageStats.nindexes,
-            totalSize: cs.storageStats.totalSize,
+          count: cs && cs.count ? cs.count.count
+            : (fallback.count !== undefined ? fallback.count : null),
+          storageStats: {
+            size: pick("size"),
+            count: pick("count"),
+            avgObjSize: pick("avgObjSize"),
+            storageSize: pick("storageSize"),
+            totalIndexSize: pick("totalIndexSize"),
+            indexSizes: pick("indexSizes"),
+            nindexes: pick("nindexes"),
+            totalSize: pick("totalSize"),
             // L11.6 — fragmentation : espace libéré réutilisable (8.0+).
-            freeStorageSize: cs.storageStats.freeStorageSize !== undefined
-              ? cs.storageStats.freeStorageSize : null,
-            wiredTiger: cs.storageStats.wiredTiger ? {
-              creationString: cs.storageStats.wiredTiger.creationString,
-              cache: cs.storageStats.wiredTiger.cache ? {
-                "bytes currently in the cache": cs.storageStats.wiredTiger.cache["bytes currently in the cache"],
-                "bytes read into cache": cs.storageStats.wiredTiger.cache["bytes read into cache"]
+            freeStorageSize: pick("freeStorageSize") !== undefined
+              ? pick("freeStorageSize") : null,
+            wiredTiger: primary.wiredTiger ? {
+              creationString: primary.wiredTiger.creationString,
+              cache: primary.wiredTiger.cache ? {
+                "bytes currently in the cache": primary.wiredTiger.cache["bytes currently in the cache"],
+                "bytes read into cache": primary.wiredTiger.cache["bytes read into cache"]
               } : null
             } : null
-          } : null,
-          queryExecStats: cs.queryExecStats || null
+          },
+          queryExecStats: (cs && cs.queryExecStats) || null
         };
 
         // Fragmentation : ratio d'espace libre sur l'espace alloué.
-        const st = cs.storageStats || {};
+        const st = {
+          freeStorageSize: pick("freeStorageSize"),
+          storageSize: pick("storageSize"),
+          numOrphanDocs: pick("numOrphanDocs"),
+          timeseries: pick("timeseries"),
+          shards: pick("shards")
+        };
         if (typeof st.freeStorageSize === "number" &&
             typeof st.storageSize === "number" && st.storageSize > 0) {
           coll.fragmentation = {
@@ -256,12 +293,35 @@ for (const ci of collInfos) {
 
         // L11.6 — orphelins (numOrphanDocs, présent sur un nœud shard avec
         // rangeDeleter activé ; absent sinon -> null).
-        if (cs.storageStats && typeof cs.storageStats.numOrphanDocs === "number") {
-          coll.orphan_docs = cs.storageStats.numOrphanDocs;
+        if (typeof st.numOrphanDocs === "number") {
+          coll.orphan_docs = st.numOrphanDocs;
         }
-      }
-    } catch (e) {
-      coll.coll_stats = { _present: false, _reason: e.message };
+
+        // L11.9 — ventilation par shard du repli `collStats` quand le mongos
+        // l'expose. Seuls des compteurs sont conservés (orphelins, tailles) ;
+        // aucune borne min/max, aucun identifiant de chunk.
+        if (st.shards && typeof st.shards === "object") {
+          const perShard = {};
+          let orphanSum = 0;
+          let orphanSeen = false;
+          for (const sid of Object.keys(st.shards)) {
+            const sd = st.shards[sid] || {};
+            perShard[sid] = {
+              size: sd.size !== undefined ? sd.size : null,
+              storageSize: sd.storageSize !== undefined ? sd.storageSize : null,
+              count: sd.count !== undefined ? sd.count : null,
+              numOrphanDocs: typeof sd.numOrphanDocs === "number" ? sd.numOrphanDocs : null
+            };
+            if (typeof sd.numOrphanDocs === "number") {
+              orphanSeen = true;
+              orphanSum += sd.numOrphanDocs;
+            }
+          }
+          coll.shard_storage_stats = perShard;
+          if (orphanSeen && coll.orphan_docs === null) {
+            coll.orphan_docs = orphanSum;
+          }
+        }
     }
 
     // L11.6 — échantillon multikey (un document) : array non borné.

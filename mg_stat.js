@@ -32,9 +32,18 @@ try {
 }
 
 // --- $indexStats par collection ----------------------------------------------
+// L11.9 : les collections Time Series sont listées avec type "timeseries" sur
+// MongoDB 9 (8.0 les exposait comme "collection"). On inclut les deux types ;
+// une collection temporelle n'a d'index utilisateur que sur les mesures, mais
+// `$indexStats` y répond légitimement (aucune erreur -> un fichier stat
+// non vide, pas un `[]` ambigu).
 let collNames = [];
 try {
   collNames = targetDb.getCollectionInfos({ type: "collection" }).map(c => c.name);
+  const tsNames = targetDb.getCollectionInfos({ type: "timeseries" }).map(c => c.name);
+  for (const n of tsNames) {
+    if (collNames.indexOf(n) === -1) collNames.push(n);
+  }
 } catch (e) {
   result._error_listCollections = e.message;
 }
