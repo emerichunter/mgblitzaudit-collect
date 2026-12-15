@@ -5,6 +5,9 @@
 #   PASS = contrôle concluant sur le fixture (finding présent ou postcondition
 #          vérifiée, ex. STAB-M01 profilage remis à 0)
 #   NA   = non applicable au fixture, compté ignoré et jamais passé
+#   (famille) = famille conditionnelle OS (mongo_l117) : le dossier os/ n'est
+#          présent que si le collecteur a lu l'hôte ; absent, le contrôle rend
+#          un NA famille hors décompte (voir la section L11.7 en fin de fichier)
 #
 # Les contrôles dont la source peut être absente du bundle (cache non saturé,
 # lag non planté) renvoient NA à l'exécution avec leur raison mesurée.
@@ -52,3 +55,14 @@ PERF-M12	mongo_l116	PASS	Fragmentation WiredTiger (freeStorageSize/storageSize >
 PERF-M13	mongo_l116	PASS	Index multikey sur tableau non borné (>= 100 éléments indexés)
 STAB-M06	mongo_l116	PASS	TTL inopérant (ttlMonitorEnabled=false ou index TTL sur champ non-Date)
 STAB-M07	mongo_l116	PASS	Validateur de schéma manquant ou incohérent (level=off / action=warn)
+# L11.7 — famille conditionnelle mongo_l117 : réglages OS Linux (os/os_<node>.json
+# produit par mg_os_collect.sh). Le dossier os/ est propre à l'hôte qui a lancé
+# le collecteur : sur un bundle de cluster, un seul nœud est mesuré. Absent du
+# bundle, ces contrôles rendent un NA famille compté hors décompte de référence.
+# Les statuts attendus ci-dessous valent pour un bundle AVEC os/ ; un bundle
+# sans os/ reste à son compteur de référence + 5 NA famille.
+OS-M01	mongo_l117	NA	Transparent Huge Pages selon version (never <= 7.0, always/defer+madvise >= 8.0)
+OS-M02	mongo_l117	NA	vm.swappiness supérieur à 1
+OS-M03	mongo_l117	NA	Readahead des disques > 256 Ko (recommandé 8 Ko en 8.0)
+OS-M04	mongo_l117	NA	Horloge système non synchronisée (NTP/chrony)
+OS-M05	mongo_l117	NA	NUMA multi-nœuds sans interleave

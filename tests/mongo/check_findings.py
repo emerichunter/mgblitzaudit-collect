@@ -68,7 +68,17 @@ L115_FAMILY = "mongo_l115"
 # est compté dans un seau « NA famille » séparé, sans déplacer le décompte de
 # référence.
 L116_FAMILY = "mongo_l116"
-CONDITIONAL_FAMILIES = (L115_FAMILY, L116_FAMILY)
+# L11.7 — famille conditionnelle mongo_l117 : réglages OS Linux lus sur l'hôte
+# du collecteur (os/os_<node>.json). THP selon version, swappiness, readahead,
+# NTP, NUMA. Même règle de NA famille que L11.5/L11.6.
+L117_FAMILY = "mongo_l117"
+CONDITIONAL_FAMILIES = (L115_FAMILY, L116_FAMILY, L117_FAMILY)
+# --- L11.7 — seuils documentés (docs/COVERAGE.md, docs/report-schema.md).
+THP_LEGACY_MAX_MAJOR = 7
+THP_NEW_VALID = ("always", "defer+madvise")
+READAHEAD_FLAG_KB = 256
+READAHEAD_RECOMMENDED_KB = 8
+SWAPPINESS_MAX = 1
 # --- L11.6 — seuils documentés (docs/COVERAGE.md, docs/report-schema.md).
 # Fragmentation WiredTiger : espace libéré réutilisable rapporté à l'espace
 # alloué ; au-delà de 20 %, une compaction peut être envisagée. On ignore les
@@ -1400,6 +1410,239 @@ def check_stab_m07(bundle):
     )
 
 
+OS_GLOB = "os/os_*.json"
+
+
+def os_entries(bundle):
+    """Itère (nom relatif, données) sur les os/os_*.json exploitables."""
+    entries = []
+    for path in json_files(bundle, OS_GLOB):
+        data, err = load_json(bundle, str(path.relative_to(Path(bundle))))
+        if err:
+            continue
+        if isinstance(data, dict) and data.get("_present") is not False:
+            entries.append((str(path.relative_to(Path(bundle))), data))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+def _os_absent_reason(bundle):
+    if not json_files(bundle, OS_GLOB):
+        return (
+            "dossier os/ absent du bundle (collecte antérieure à L11.7 — "
+            "réglages OS non mesurés)"
+        )
+    return "os/os_*.json illisible ou vide (réglages OS non mesurés)"
+
+
+def _os_mongo_major(entry, manifest_major):
+    mongo = entry.get("mongo") if isinstance(entry.get("mongo"), dict) else {}
+    major = as_int(mongo.get("major_version"))
+    if major is None:
+        major = as_int(manifest_major)
+    return major
+
+
+def _os_manifest_major(bundle):
+    manifest, err = load_json(bundle, "manifest.json")
+    if err or not isinstance(manifest, dict):
+        return None
+    major = as_int(manifest.get("major_version"))
+    if major is None:
+        version = manifest.get("mongodb_version")
+        if isinstance(version, str) and "." in version:
+            major = as_int(version.split(".")[0])
+    return major
+
+
+def check_os_m01(bundle):
+    """OS-M01 : THP mal réglées pour la version MongoDB (polarité inversée).
+
+    MongoDB <= 7.0 : « never » attendu. MongoDB >= 8.0 : « always » ou
+    « defer+madvise » attendu. NA famille si os/ absent ; NA motivé si THP ou
+    la version MongoDB est inconnue.
+    """
+    entries = os_entries(bundle)
+    if not entries:
+        return None, _os_absent_reason(bundle)
+    manifest_major = _os_manifest_major(bundle)
+    unmeasured = []
+    unknown_version = []
+    bad = []
+    good = []
+    for name, entry in entries:
+        thp = entry.get("thp") if isinstance(entry.get("thp"), dict) else {}
+        enabled = thp.get("enabled")
+        major = _os_mongo_major(entry, manifest_major)
+        node = entry.get("node_id") or name
+        if not isinstance(enabled, str) or not enabled:
+            unmeasured.append(f"{node} (thp non mesuré)")
+            continue
+        if major is None:
+            unknown_version.append(f"{node} (version MongoDB inconnue)")
+            continue
+        if major <= THP_LEGACY_MAX_MAJOR:
+            if enabled == "never":
+                good.append(f"{node} THP=never (MongoDB {major})")
+            else:
+                bad.append(f"{node} THP={enabled} alors que MongoDB {major} exige never")
+        else:
+            if enabled in THP_NEW_VALID:
+                good.append(f"{node} THP={enabled} (MongoDB {major})")
+            else:
+                bad.append(
+                    f"{node} THP={enabled} alors que MongoDB {major} exige "
+                    f"always ou defer+madvise"
+                )
+    if bad:
+        return True, "; ".join(bad[:3])
+    if good:
+        return False, "; ".join(good[:3]) + " — réglage conforme"
+    if unknown_version:
+        return None, (
+            "version MongoDB inconnue : polarité THP indéterminable ("
+            + ", ".join(unknown_version[:2]) + ")"
+        )
+    return None, "THP non mesuré sur aucun nœud (" + ", ".join(unmeasured[:2]) + ")"
+
+
+def check_os_m02(bundle):
+    """OS-M02 : vm.swappiness > 1. NA famille si os/ absent."""
+    entries = os_entries(bundle)
+    if not entries:
+        return None, _os_absent_reason(bundle)
+    high = []
+    observed = []
+    for name, entry in entries:
+        value = as_int(entry.get("swappiness"))
+        node = entry.get("node_id") or name
+        if value is None:
+            continue
+        observed.append(f"{node}={value}")
+        if value > SWAPPINESS_MAX:
+            high.append(f"{node} vm.swappiness={value} (> {SWAPPINESS_MAX})")
+    if high:
+        return True, "; ".join(high[:3])
+    if observed:
+        return False, "vm.swappiness sous contrôle (" + ", ".join(observed[:3]) + ")"
+    return None, "vm.swappiness illisible sur tous les nœuds"
+
+
+def check_os_m03(bundle):
+    """OS-M03 : readahead > 256 Ko (recommandation MongoDB 8.0 : 8 Ko).
+
+    Seuil de finding > 256 Ko. Entre 8 et 256 Ko, verdict PASS avec mention de
+    la recommandation 8.0. NA famille si os/ absent ; NA motivé sans mesure.
+    """
+    entries = os_entries(bundle)
+    if not entries:
+        return None, _os_absent_reason(bundle)
+    high = []
+    below_recommendation = []
+    observed = []
+    for name, entry in entries:
+        node = entry.get("node_id") or name
+        devices = entry.get("devices")
+        if not isinstance(devices, list):
+            devices = []
+        for device in devices:
+            if not isinstance(device, dict):
+                continue
+            read_ahead = as_int(device.get("read_ahead_kb"))
+            device_name = device.get("device")
+            if read_ahead is None:
+                continue
+            observed.append(f"{node}:{device_name}={read_ahead} Ko")
+            if read_ahead > READAHEAD_FLAG_KB:
+                high.append(
+                    f"{node}:{device_name} read_ahead_kb={read_ahead} "
+                    f"(> {READAHEAD_FLAG_KB} Ko)"
+                )
+            elif read_ahead > READAHEAD_RECOMMENDED_KB:
+                below_recommendation.append(
+                    f"{node}:{device_name} read_ahead_kb={read_ahead} "
+                    f"(> {READAHEAD_RECOMMENDED_KB} Ko recommandé en 8.0)"
+                )
+    if high:
+        return True, "; ".join(high[:3])
+    if observed:
+        detail = (
+            f"{len(observed)} device(s) sous le seuil {READAHEAD_FLAG_KB} Ko "
+            f"({', '.join(observed[:3])})"
+        )
+        if below_recommendation:
+            detail += (
+                f" — non optimal pour MongoDB 8.0 : "
+                f"{'; '.join(below_recommendation[:3])}"
+            )
+        return False, detail
+    return None, "read_ahead_kb illisible sur tous les dispositifs listés"
+
+
+def check_os_m04(bundle):
+    """OS-M04 : horloge système non synchronisée. NA famille si os/ absent."""
+    entries = os_entries(bundle)
+    if not entries:
+        return None, _os_absent_reason(bundle)
+    unsynced = []
+    synced = []
+    unmeasured = []
+    for name, entry in entries:
+        ntp = entry.get("ntp") if isinstance(entry.get("ntp"), dict) else {}
+        node = entry.get("node_id") or name
+        state = ntp.get("synchronized")
+        method = ntp.get("method")
+        if state is True:
+            synced.append(f"{node} ({method}) synchronisée")
+        elif state is False:
+            unsynced.append(
+                f"{node} : horloge non synchronisée "
+                f"(méthode={method}, état={ntp.get('state')})"
+            )
+        else:
+            unmeasured.append(f"{node} : {ntp.get('reason') or 'état NTP illisible'}")
+    if unsynced:
+        return True, "; ".join(unsynced[:3])
+    if synced:
+        return False, "; ".join(synced[:3])
+    return None, "NTP non mesuré (" + "; ".join(unmeasured[:2]) + ")"
+
+
+def check_os_m05(bundle):
+    """OS-M05 : NUMA multi-nœuds sans interleave. NA famille si os/ absent."""
+    entries = os_entries(bundle)
+    if not entries:
+        return None, _os_absent_reason(bundle)
+    bad = []
+    good = []
+    unmeasured = []
+    for name, entry in entries:
+        numa = entry.get("numa") if isinstance(entry.get("numa"), dict) else {}
+        node = entry.get("node_id") or name
+        nodes = as_int(numa.get("nodes"))
+        mode = numa.get("mode")
+        if nodes is None or not isinstance(mode, str) or not mode:
+            unmeasured.append(f"{node} : {numa.get('reason') or 'NUMA non mesuré'}")
+            continue
+        if nodes < 2:
+            good.append(f"{node} : 1 nœud NUMA (pas de ruban à entrelacer)")
+            continue
+        if mode.lower().startswith("interleave"):
+            good.append(f"{node} : {nodes} nœuds NUMA, mode {mode}")
+            continue
+        if mode.lower() in ("default", "local", "preferred"):
+            bad.append(
+                f"{node} : {nodes} nœuds NUMA, mode NUMA {mode} (pas d'interleave)"
+            )
+            continue
+        unmeasured.append(f"{node} : mode NUMA non conclusif «{mode}»")
+    if bad:
+        return True, "; ".join(bad[:3])
+    if good:
+        return False, "; ".join(good[:3])
+    return None, "NUMA non mesuré (" + "; ".join(unmeasured[:2]) + ")"
+
+
 CHECKS = {
     "SHARD-M01": check_shard_m01,
     "SHARD-M02": check_shard_m02,
@@ -1430,6 +1673,11 @@ CHECKS = {
     "SEC-M01": check_sec_m01,
     "SEC-M02": check_sec_m02,
     "SEC-M03": check_sec_m03,
+    "OS-M01": check_os_m01,
+    "OS-M02": check_os_m02,
+    "OS-M03": check_os_m03,
+    "OS-M04": check_os_m04,
+    "OS-M05": check_os_m05,
 }
 
 
@@ -1479,6 +1727,11 @@ def main(argv=None):
     famille_na = 0
     failures = []
     sharded = bundle_is_sharded(bundle)
+    # Familles conditionnelles réellement mesurées : la section L11.7 (os/) est
+    # présente ou non dans CE bundle. Sans os/, le statut attendu écrit en
+    # expected.tsv est « NA » (bundle de référence) ; avec os/, les statuts
+    # attendus ci-dessus valent et le verdict réel est imprimé.
+    l117_in_bundle = bool(os_entries(bundle))
 
     if not args.quiet:
         print()
@@ -1488,10 +1741,27 @@ def main(argv=None):
         print()
 
     for check_id, famille, status, description in controls:
-        if status == "NA":
+        if status == "NA" and famille != L117_FAMILY:
             skipped += 1
             if not args.quiet:
                 print(f"  SKIP  {check_id} : {description} — NA (non applicable)")
+            continue
+
+        # L11.7 — famille OS : un statut attendu « NA » vaut pour un bundle
+        # SANS dossier os/. Avec os/, on exécute le contrôle pour imprimer le
+        # verdict réel (diagnostic) ; les compteurs harnais/moteur restent hors
+        # décompte (NA famille), comme les bundles de référence.
+        if status == "NA" and famille == L117_FAMILY:
+            if not l117_in_bundle:
+                skipped += 1
+                if not args.quiet:
+                    print(f"  SKIP  {check_id} : {description} — NA (os/ absent)")
+                continue
+            found, detail = CHECKS[check_id](bundle)
+            verdict = "PASS" if found is True else ("FAIL" if found is False else "NA")
+            if not args.quiet:
+                print(f"  INFO  {check_id} : {description} — verdict réel {verdict} ({detail})")
+            skipped += 1
             continue
 
         # Les contrôles SHARD-* ne s'appliquent qu'à un cluster shardé. Sur un
@@ -1546,7 +1816,7 @@ def main(argv=None):
     print(f"  {passed} passés, {failed} échoués, {skipped} ignorés")
     if famille_na:
         print(
-            f"  ({famille_na} contrôle(s) NA famille (L11.5/L11.6) — section source "
+            f"  ({famille_na} contrôle(s) NA famille (L11.5/L11.6/L11.7) — section source "
             "absente de ce bundle, hors décompte de référence)"
         )
     if offscope:

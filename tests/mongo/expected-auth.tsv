@@ -48,3 +48,11 @@ PERF-M12	mongo_l116	PASS	Fragmentation WiredTiger (freeStorageSize/storageSize >
 PERF-M13	mongo_l116	PASS	Index multikey sur tableau non borné (>= 100 éléments indexés)
 STAB-M06	mongo_l116	PASS	TTL inopérant (ttlMonitorEnabled=false ou index TTL sur champ non-Date)
 STAB-M07	mongo_l116	PASS	Validateur de schéma manquant ou incohérent (level=off / action=warn)
+# L11.7 — famille conditionnelle mongo_l117 : réglages OS Linux. Absent du
+# bundle, NA famille hors décompte de référence auth (12/0/3). Les statuts
+# attendus valent pour un bundle AVEC os/.
+OS-M01	mongo_l117	NA	Transparent Huge Pages selon version (never <= 7.0, always/defer+madvise >= 8.0)
+OS-M02	mongo_l117	NA	vm.swappiness supérieur à 1
+OS-M03	mongo_l117	NA	Readahead des disques > 256 Ko (recommandé 8 Ko en 8.0)
+OS-M04	mongo_l117	NA	NTP/chrony non synchrone
+OS-M05	mongo_l117	NA	NUMA sans interleave
