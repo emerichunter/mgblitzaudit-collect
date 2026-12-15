@@ -1732,6 +1732,8 @@ def main(argv=None):
     # expected.tsv est « NA » (bundle de référence) ; avec os/, les statuts
     # attendus ci-dessus valent et le verdict réel est imprimé.
     l117_in_bundle = bool(os_entries(bundle))
+    # L11.7 : quand os/ est présent, les contrôles OS comptent réellement
+    # (PASS/FAIL), comme dans le moteur. Sans os/, ils rendent NA famille.
 
     if not args.quiet:
         print()
@@ -1745,23 +1747,6 @@ def main(argv=None):
             skipped += 1
             if not args.quiet:
                 print(f"  SKIP  {check_id} : {description} — NA (non applicable)")
-            continue
-
-        # L11.7 — famille OS : un statut attendu « NA » vaut pour un bundle
-        # SANS dossier os/. Avec os/, on exécute le contrôle pour imprimer le
-        # verdict réel (diagnostic) ; les compteurs harnais/moteur restent hors
-        # décompte (NA famille), comme les bundles de référence.
-        if status == "NA" and famille == L117_FAMILY:
-            if not l117_in_bundle:
-                skipped += 1
-                if not args.quiet:
-                    print(f"  SKIP  {check_id} : {description} — NA (os/ absent)")
-                continue
-            found, detail = CHECKS[check_id](bundle)
-            verdict = "PASS" if found is True else ("FAIL" if found is False else "NA")
-            if not args.quiet:
-                print(f"  INFO  {check_id} : {description} — verdict réel {verdict} ({detail})")
-            skipped += 1
             continue
 
         # Les contrôles SHARD-* ne s'appliquent qu'à un cluster shardé. Sur un
