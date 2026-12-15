@@ -26,8 +26,11 @@ cluster (through `mongos`).
   chunks, balancer state, cluster version, sharded databases.
 - **Profile digest**: when the server already runs the database profiler, the
   collector exports aggregated counters per query shape (hashed shape, call
-  count, `docsExamined`, `keysExamined`, `nreturned`, duration); never a
-  predicate and never a document.
+  count, `docsExamined`, `keysExamined`, `nreturned`, duration) and, for the
+  entries it sees in `system.profile`, a normalized command filter
+  (`command_filter_normalized`) in which every literal (string, number, boolean,
+  date) is replaced server-side by `?` before it leaves the node; never a
+  predicate value and never a document.
 
 ## What does not leave the server
 
@@ -71,12 +74,20 @@ access.
 
 | Version | Replica set | Sharded cluster |
 |---|---|---|
-| MongoDB 6.0 | Validated live | Validated live |
-| MongoDB 7.0 | Validated live | Validated live |
-| MongoDB 8.0 | Validated live | Validated live |
+| MongoDB 6.0 | Validated live | Commands exist; matrix to replay |
+| MongoDB 7.0 | Validated live | Commands exist; matrix to replay |
+| MongoDB 8.0 | Validated live | Validated live (8.0.40) |
 
-Authentication was validated live on 6.0, 7.0 and 8.0 with a keyfile-protected
-replica set (`12 passés / 0 échoué / 3 ignorés` on each).
+Authentication (keyfile-protected replica set) was validated live on 6.0, 7.0 and
+8.0 (`12 passés / 0 échoué / 3 ignorés` on each).
+
+The sharded path is validated live on **8.0.40 only**. The administrative
+commands it relies on (`config.shards`, `config.collections`,
+`config.chunks`, `balancerStatus`, `$collStats`) exist on 6.0 and 7.0, but the
+sharded 6.0 / 7.0 matrix has **not** been replayed yet (the version images have
+to be re-pulled and disk is tight). Until it is, treat sharded 6.0 / 7.0 as
+unverified rather than supported.
+
 Atlas and other managed offerings are not yet covered: they refuse the
 administrative commands the collector relies on, and the affected sections are
 written as `_present: false` with a reason rather than silently empty.
