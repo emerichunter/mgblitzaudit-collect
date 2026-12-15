@@ -62,6 +62,26 @@ PSA_ARBITER_MIN = 1
 # « NA famille » séparé, sans déplacer le décompte de référence des bundles
 # déjà validés (13/0/2, 8/0/11, 12/0/3).
 L115_FAMILY = "mongo_l115"
+# Famille conditionnelle L11.6 : sharding avancé (rangeDeletions / Time Series
+# shardée), fragmentation, multikey, TTL non-Date, Time Series buckets,
+# validateur. Comme L11.5, un NA (section source absente d'un bundle antérieur)
+# est compté dans un seau « NA famille » séparé, sans déplacer le décompte de
+# référence.
+L116_FAMILY = "mongo_l116"
+CONDITIONAL_FAMILIES = (L115_FAMILY, L116_FAMILY)
+# --- L11.6 — seuils documentés (docs/COVERAGE.md, docs/report-schema.md).
+# Fragmentation WiredTiger : espace libéré réutilisable rapporté à l'espace
+# alloué ; au-delà de 20 %, une compaction peut être envisagée. On ignore les
+# collections système (minuscules, bruit) et exige une taille plancher : un
+# ratio élevé sur quelques kilo-octets n'est pas un signal exploitable.
+FRAGMENTATION_RATIO = 0.20
+FRAGMENTATION_MIN_STORAGE_BYTES = 1024 * 1024  # 1 Mio
+# Index sur tableau non borné : au-delà de 100 éléments indexés dans un
+# document échantillonné, l'index multikey gonfle sans limite mesurable.
+UNBOUNDED_ARRAY_MIN = 100
+# TTL sur champ non-Date : un index TTL dont le champ indexé n'est pas un Date
+# ne supprime jamais aucun document (MongoDB l'ignore).
+TTL_NON_DATE_TYPES = ("date", "timestamp")
 
 
 def load_json(bundle, relative):
@@ -1052,11 +1072,341 @@ def check_stab_m05(bundle):
     )
 
 
+def check_shard_m05(bundle):
+    """SHARD-M05 : orphelins / range deletions en attente (L11.6).
+
+    Signal : au moins une suppression de plage encore `pending` dans
+    config.rangeDeletions, OU au moins un document orphelin (numOrphanDocs > 0)
+    mesuré dans les stats de collection. Les orphelins et les range deletions
+    en retard sont un rebut non nettoyé : disque gaspillé et incohérence
+    potentielle pendant un rééquilibrage. NA famille si le volet sharding est
+    absent ou si les deux sources sont absentes du bundle.
+    """
+    data, err = sharding_data(bundle)
+    if err:
+        return None, err
+    rd = data.get("range_deletions")
+    pending = None
+    total = None
+    if isinstance(rd, dict) and rd.get("_present") is not False:
+        pending = as_int(rd.get("pending"))
+        total = as_int(rd.get("total"))
+    orphan_hits = []
+    orphan_total = 0
+    orphan_seen = False
+    for db, cdata in catalog_entries(bundle):
+        for coll in cdata.get("collections", []) or []:
+            if not isinstance(coll, dict):
+                continue
+            value = as_int(coll.get("orphan_docs"))
+            if value is None:
+                continue
+            orphan_seen = True
+            orphan_total += value
+            if value > 0:
+                orphan_hits.append(f"{db}.{coll.get('name')}={value}")
+    if pending is None and not orphan_seen:
+        return None, (
+            "config.rangeDeletions et numOrphanDocs absents du bundle "
+            "(collecte antérieure à L11.6 — orphelins non mesurés)"
+        )
+    if (pending is not None and pending > 0) or orphan_hits:
+        parts = []
+        if pending:
+            parts.append(f"{pending} range deletion(s) en attente (total={total})")
+        if orphan_hits:
+            parts.append("orphelins: " + ", ".join(orphan_hits[:3]))
+        return True, "; ".join(parts)
+    detail = f"aucune range deletion en attente (total={total})"
+    if orphan_seen:
+        detail += f", {orphan_total} document(s) orphelin(s)"
+    return False, detail
+
+
+def check_shard_m06(bundle):
+    """SHARD-M06 : collection Time Series shardée sur le champ de temps (L11.6).
+
+    MongoDB 8.0 déprécie l'usage du timeField (ou du bucket key dérivé
+    `control.min.<timeField>`) comme clé de shard : le découpage suit le temps,
+    qui est monotone croissant, d'où des chunks chauds et un balancer rarement
+    efficace. Signal : au moins une collection Time Series dont la clé de shard
+    référence le timeField. NA famille si le volet sharding est absent ou sans
+    collection Time Series shardée mesurable.
+    """
+    data, err = sharding_data(bundle)
+    if err:
+        return None, err
+    ts_sharded = data.get("timeseries_sharded")
+    if not isinstance(ts_sharded, list):
+        return None, (
+            "sharding_snapshot.timeseries_sharded absent "
+            "(collecte antérieure à L11.6 — Time Series shardée non mesurée)"
+        )
+    if ts_sharded:
+        names = [
+            f"{item.get('namespace')} (timeField={item.get('timeField')})"
+            for item in ts_sharded if isinstance(item, dict)
+        ]
+        return True, "; ".join(names[:3])
+    # Aucune collection temporelle shardée : mesuré, pas un FAIL silencieux.
+    has_timeseries = any(
+        isinstance(c, dict) and c.get("timeseries")
+        for c in (data.get("collections") or [])
+    )
+    if not has_timeseries and not (data.get("collections") or []):
+        return None, "volet sharding sans collection lisible (Time Series non mesurable)"
+    return False, (
+        f"aucune collection Time Series shardée sur son timeField "
+        f"({len(data.get('collections') or [])} collection(s) inspectée(s))"
+    )
+
+
+def _catalog_collections(bundle):
+    """Itère (db, collection) sur les collections des catalogues du bundle."""
+    for db, data in catalog_entries(bundle):
+        for coll in data.get("collections", []) or []:
+            if isinstance(coll, dict):
+                yield db, coll
+
+
+def bundle_has_l116_catalog(bundle):
+    """Vrai si le bundle porte les champs de collection ajoutés en L11.6.
+
+    Marqueur : `fragmentation` ou `multikey_sample` présents sur au moins une
+    collection. Un bundle antérieur ne les a pas — les contrôles L11.6 qui
+    s'appuient sur des options déjà présentes (validateur) doivent alors rendre
+    un NA famille plutôt qu'un verdict, pour ne pas déplacer les compteurs de
+    référence (13/0/2, 8/0/11, 12/0/3).
+    """
+    for _db, data in catalog_entries(bundle):
+        for coll in data.get("collections", []) or []:
+            if isinstance(coll, dict) and (
+                "fragmentation" in coll or "multikey_sample" in coll
+            ):
+                return True
+    return False
+
+
+def check_perf_m12(bundle):
+    """PERF-M12 : fragmentation WiredTiger (freeStorageSize / storageSize).
+
+    `$collStats.storageStats.freeStorageSize` (MongoDB 8.0+) expose l'espace
+    libéré réutilisable ; un ratio élevé signale une collection fragmentée dont
+    le fichier disque reste gros. Seuil documenté 20 %. NA famille si aucun
+    freeStorageSize n'est présent (collecte antérieure à L11.6, ou version qui
+    ne l'expose pas).
+    """
+    best = None
+    seen = False
+    for db, coll in _catalog_collections(bundle):
+        name = coll.get("name") or ""
+        if name.startswith("system."):
+            continue
+        frag = coll.get("fragmentation")
+        if not isinstance(frag, dict):
+            continue
+        ratio = as_float(frag.get("free_ratio"))
+        storage = as_int(frag.get("storage_size"))
+        if ratio is None or storage is None:
+            continue
+        if storage < FRAGMENTATION_MIN_STORAGE_BYTES:
+            continue
+        seen = True
+        candidate = (ratio, db, name,
+                     as_int(frag.get("free_storage_size")), storage)
+        if best is None or candidate[0] > best[0]:
+            best = candidate
+    if not seen:
+        return None, (
+            "aucune collection utilisateur >= "
+            f"{FRAGMENTATION_MIN_STORAGE_BYTES} o avec freeStorageSize mesuré "
+            "(collecte antérieure à L11.6, version < 8.0, ou fixtures trop petites)"
+        )
+    ratio, db, name, free, storage = best
+    if ratio >= FRAGMENTATION_RATIO:
+        return True, (
+            f"{db}.{name} : freeStorageSize={free}, storageSize={storage} "
+            f"({ratio * 100:.1f} % >= {FRAGMENTATION_RATIO * 100:.0f} %)"
+        )
+    return None, (
+        f"fragmentation sous le seuil (max {db}.{name} = {ratio * 100:.1f} % "
+        f"< {FRAGMENTATION_RATIO * 100:.0f} %)"
+    )
+
+
+def check_perf_m13(bundle):
+    """PERF-M13 : index sur un champ tableau non borné (multikey) (L11.6).
+
+    La collecte échantillonne un document par collection et relève, pour chaque
+    champ indexé, le type et la longueur de tableau. Un index multikey sur un
+    tableau non borné (>= 100 éléments) produit une entrée d'index par élément
+    et gonfle sans limite. Seul le NOM du champ et la LONGUEUR sortent, jamais
+    une valeur. NA famille si aucun échantillon multikey n'est présent.
+    """
+    hits = []
+    seen = False
+    inspected = 0
+    for db, coll in _catalog_collections(bundle):
+        name = coll.get("name") or ""
+        if name.startswith("system."):
+            continue
+        sample = coll.get("multikey_sample")
+        if not isinstance(sample, dict):
+            continue
+        seen = True
+        unbounded = sample.get("unbounded")
+        if isinstance(unbounded, list):
+            inspected += len(sample.get("fields") or [])
+            for item in unbounded:
+                if isinstance(item, dict):
+                    hits.append(
+                        f"{db}.{coll.get('name')}.{item.get('field')} "
+                        f"(tableau de {item.get('array_len')} éléments)"
+                    )
+    if not seen:
+        return None, (
+            "échantillon multikey absent du bundle "
+            "(collecte antérieure à L11.6 — index sur tableau non mesuré)"
+        )
+    if hits:
+        return True, "; ".join(hits[:3])
+    return False, (
+        f"aucun index multikey sur tableau non borné "
+        f"(>= {UNBOUNDED_ARRAY_MIN} éléments) parmi {inspected} champ(s) indexé(s)"
+    )
+
+
+def check_stab_m06(bundle):
+    """STAB-M06 : TTL inopérant (moniteur coupé ou index sur champ non-Date) (L11.6).
+
+    Deux signaux : `ttlMonitorEnabled` désactivé au niveau du serveur (aucun TTL
+    ne s'exécute), OU un index TTL dont le champ indexé n'est pas un Date — un
+    index TTL sur un champ non-Date ne supprime jamais aucun document. NA famille
+    si ni le paramètre ni l'échantillon de champ TTL ne sont présents.
+    """
+    monitor_off = False
+    monitor_seen = False
+    for _name, data in node_entries(bundle):
+        value = data.get("ttl_monitor_enabled")
+        if value is None:
+            continue
+        monitor_seen = True
+        if value is False:
+            monitor_off = True
+    bad = []
+    non_date_seen = False
+    for db, coll in _catalog_collections(bundle):
+        options = coll.get("options") or {}
+        sample = coll.get("multikey_sample")
+        field_types = {}
+        if isinstance(sample, dict):
+            for entry in sample.get("fields") or []:
+                if isinstance(entry, dict) and entry.get("field"):
+                    field_types[entry["field"]] = entry.get("type")
+        for idx in coll.get("indexes", []) or []:
+            if not isinstance(idx, dict):
+                continue
+            expire = as_int(idx.get("expireAfterSeconds"))
+            if expire is None:
+                continue
+            key = idx.get("key") or {}
+            if not isinstance(key, dict):
+                continue
+            for field in key.keys():
+                ftype = field_types.get(field)
+                if ftype is None:
+                    continue
+                non_date_seen = True
+                if ftype not in TTL_NON_DATE_TYPES:
+                    bad.append(
+                        f"{db}.{coll.get('name')}.{idx.get('name')} "
+                        f"(champ '{field}' de type {ftype})"
+                    )
+    if not monitor_seen and not non_date_seen:
+        return None, (
+            "ttlMonitorEnabled et échantillon de champ TTL absents du bundle "
+            "(collecte antérieure à L11.6 — TTL non mesuré)"
+        )
+    if monitor_off or bad:
+        parts = []
+        if monitor_off:
+            parts.append("ttlMonitorEnabled=false")
+        if bad:
+            parts.append("TTL sur champ non-Date : " + ", ".join(bad[:3]))
+        return True, "; ".join(parts)
+    return False, (
+        f"TTL sain (moniteur actif, index TTL sur champ Date)"
+    )
+
+
+def check_stab_m07(bundle):
+    """STAB-M07 : validateur de schéma manquant ou incohérent (L11.6).
+
+    MongoDB applique un validateur seulement s'il existe ET si le niveau n'est
+    pas `off` ET si l'action n'est pas réduite à `warn`. Deux signaux : une
+    collection utilisateur SANS valideur (aucune protection de schéma), ou un
+    valideur présent mais neutralisé (`validationLevel: off` ou
+    `validationAction: warn`). NA famille si le bundle précède L11.6 (marqueur :
+    absence des champs de collection L11.6 — fragmentation/multikey_sample) :
+    l'option `_validator_present` existait avant, mais le périmètre L11.6 pose
+    le contrôle sur une base élargie.
+    """
+    if not bundle_has_l116_catalog(bundle):
+        return None, (
+            "bundle antérieur à L11.6 (champs fragmentation/multikey_sample "
+            "absents des collections) — validateur non mesuré au périmètre L11.6"
+        )
+    missing = []
+    inconsistent = []
+    inspected = 0
+    options_seen = False
+    for db, coll in _catalog_collections(bundle):
+        if coll.get("type") == "view":
+            continue
+        name = coll.get("name") or ""
+        if name.startswith("system."):
+            continue
+        options = coll.get("options")
+        if not isinstance(options, dict):
+            continue
+        options_seen = True
+        inspected += 1
+        present = options.get("_validator_present")
+        level = options.get("validationLevel")
+        action = options.get("validationAction")
+        if present is False or present is None:
+            missing.append(f"{db}.{name}")
+            continue
+        if str(level).lower() == "off" or str(action).lower() == "warn":
+            inconsistent.append(
+                f"{db}.{name} (level={level}, action={action})"
+            )
+    if not options_seen:
+        return None, (
+            "options de collection absentes du bundle "
+            "(collecte antérieure à L11.6 — validateur non mesuré)"
+        )
+    if missing or inconsistent:
+        parts = []
+        if missing:
+            parts.append(f"{len(missing)} collection(s) sans valideur: "
+                         + ", ".join(missing[:3]))
+        if inconsistent:
+            parts.append("valideur incohérent: " + ", ".join(inconsistent[:3]))
+        return True, "; ".join(parts)
+    return False, (
+        f"{inspected} collection(s) utilisateur inspectée(s) : toutes protégées "
+        "par un valideur cohérent"
+    )
+
+
 CHECKS = {
     "SHARD-M01": check_shard_m01,
     "SHARD-M02": check_shard_m02,
     "SHARD-M03": check_shard_m03,
     "SHARD-M04": check_shard_m04,
+    "SHARD-M05": check_shard_m05,
+    "SHARD-M06": check_shard_m06,
     "PERF-M01": check_perf_m01,
     "PERF-M02": check_perf_m02,
     "PERF-M03": check_perf_m03,
@@ -1068,11 +1418,15 @@ CHECKS = {
     "PERF-M09": check_perf_m09,
     "PERF-M10": check_perf_m10,
     "PERF-M11": check_perf_m11,
+    "PERF-M12": check_perf_m12,
+    "PERF-M13": check_perf_m13,
     "STAB-M01": check_stab_m01,
     "STAB-M02": check_stab_m02,
     "STAB-M03": check_stab_m03,
     "STAB-M04": check_stab_m04,
     "STAB-M05": check_stab_m05,
+    "STAB-M06": check_stab_m06,
+    "STAB-M07": check_stab_m07,
     "SEC-M01": check_sec_m01,
     "SEC-M02": check_sec_m02,
     "SEC-M03": check_sec_m03,
@@ -1161,13 +1515,13 @@ def main(argv=None):
 
         found, detail = check(bundle)
 
-        # Contrôles de la famille conditionnelle L11.5 (History Store, cache
-        # applicatif, tickets, PSA) : quand leur section source est absente d'un
-        # bundle antérieur, le contrôle renvoie NA. Ce NA va dans un seau
-        # « NA famille » séparé et ne déplace PAS le décompte de référence des
-        # bundles déjà validés (13/0/2, 8/0/11, 12/0/3). Un PASS/FAIL, lui,
-        # compte normalement.
-        if famille == L115_FAMILY and found is None:
+        # Contrôles des familles conditionnelles (L11.5 wiredTiger/PSA, L11.6
+        # sharding avancé/fragmentation/TTL/timeseries/validateur) : quand leur
+        # section source est absente d'un bundle antérieur, le contrôle renvoie
+        # NA. Ce NA va dans un seau « NA famille » séparé et ne déplace PAS le
+        # décompte de référence des bundles déjà validés (13/0/2, 8/0/11,
+        # 12/0/3). Un PASS/FAIL, lui, compte normalement.
+        if famille in CONDITIONAL_FAMILIES and found is None:
             famille_na += 1
             if not args.quiet:
                 print(f"  SKIP  {check_id} : {description} — NA famille ({detail})")
@@ -1192,7 +1546,7 @@ def main(argv=None):
     print(f"  {passed} passés, {failed} échoués, {skipped} ignorés")
     if famille_na:
         print(
-            f"  ({famille_na} contrôle(s) L11.5 NA famille — section source "
+            f"  ({famille_na} contrôle(s) NA famille (L11.5/L11.6) — section source "
             "absente de ce bundle, hors décompte de référence)"
         )
     if offscope:

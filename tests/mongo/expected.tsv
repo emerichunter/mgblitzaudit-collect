@@ -41,3 +41,14 @@ PERF-M10	mongo_l115	PASS	Cache WiredTiger applicatif insuffisant (évictions app
 PERF-M11	mongo_l115	PASS	Tickets réellement congestionnés (queueLength > 0 ou temps en file >= 1 s)
 STAB-M04	mongo_l115	PASS	History Store qui gonfle (WiredTigerHS.wt >= 1 Gio ou HS en cache >= 25 %)
 STAB-M05	mongo_l115	PASS	Topologie PSA risquée (arbitre déclaré dans rs.conf)
+# L11.6 — famille conditionnelle mongo_l116 : sharding avancé (rangeDeletions,
+# Time Series shardée), fragmentation WiredTiger, index multikey, TTL non-Date,
+# validateur de schéma. Même règle : NA (section source absente d'un bundle
+# antérieur) va dans un seau « NA famille » séparé et ne déplace PAS le
+# décompte de référence. SHARD-M05/M06 restent sharding-only (hors topologie).
+SHARD-M05	mongo_l116	PASS	Orphelins / range deletions en attente (config.rangeDeletions pending)
+SHARD-M06	mongo_l116	PASS	Time Series shardée sur son timeField (déprécié 8.0)
+PERF-M12	mongo_l116	PASS	Fragmentation WiredTiger (freeStorageSize/storageSize >= 20 %)
+PERF-M13	mongo_l116	PASS	Index multikey sur tableau non borné (>= 100 éléments indexés)
+STAB-M06	mongo_l116	PASS	TTL inopérant (ttlMonitorEnabled=false ou index TTL sur champ non-Date)
+STAB-M07	mongo_l116	PASS	Validateur de schéma manquant ou incohérent (level=off / action=warn)

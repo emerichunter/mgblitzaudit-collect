@@ -28,7 +28,13 @@ const SEED_COLLECTIONS = [
   "mg_seed_redundant",
   "mg_seed_ttl",
   "mg_seed_noindex",
-  "mg_seed_wide"
+  "mg_seed_wide",
+  // L11.6
+  "mg_seed_frag",
+  "mg_seed_timeseries",
+  "mg_seed_unbounded",
+  "mg_seed_validated",
+  "mg_seed_badvalidator"
 ];
 const DOCS_ORDERS = 20000;
 
@@ -261,6 +267,110 @@ target.getCollection("mg_seed_wide").createIndex(
   { name: "ix_seed_wide_bad" }
 );
 log("mg_seed_wide : index 6 champs mal ordonné (status en tête)");
+
+// --- 5b. L11.6 — Fragmentation WiredTiger ---------------------------------
+// On insère puis supprime massivement : freeStorageSize devient non nul
+// (espace libéré réutilisable), mesurable via $collStats.storageStats.
+const fragDocs = [];
+for (let i = 0; i < 5000; i++) {
+  fragDocs.push({ k: i, payload: "x".repeat(200) });
+  if (fragDocs.length === 1000) {
+    target.getCollection("mg_seed_frag").insertMany(fragDocs);
+    fragDocs.length = 0;
+  }
+}
+if (fragDocs.length > 0) target.getCollection("mg_seed_frag").insertMany(fragDocs);
+target.getCollection("mg_seed_frag").deleteMany({ k: { $lt: 4000 } });
+target.getCollection("mg_seed_frag").createIndex({ k: 1 }, { name: "ix_seed_frag_k" });
+log("mg_seed_frag : 5000 insérés, 4000 supprimés (fragmentation mesurable)");
+
+// --- 5c. L11.6 — Time Series ----------------------------------------------
+// Collection Time Series standard : sert de témoin pour les stats de buckets
+// ($collStats.storageStats.timeseries) et pour la détection timeField.
+try {
+  target.createCollection("mg_seed_timeseries", {
+    timeseries: {
+      timeField: "ts",
+      metaField: "sensor",
+      granularity: "seconds"
+    }
+  });
+  const tsDocs = [];
+  for (let i = 0; i < 3000; i++) {
+    tsDocs.push({
+      ts: new Date(Date.now() - i * 1000),
+      sensor: "s" + (i % 5),
+      value: i % 100
+    });
+    if (tsDocs.length === 500) {
+      target.getCollection("mg_seed_timeseries").insertMany(tsDocs);
+      tsDocs.length = 0;
+    }
+  }
+  if (tsDocs.length > 0) target.getCollection("mg_seed_timeseries").insertMany(tsDocs);
+  log("mg_seed_timeseries : 3000 mesures insérées");
+} catch (e) {
+  log("createCollection timeseries ignorée : " + e.message);
+}
+
+// --- 5d. L11.6 — Index multikey sur champ tableau non borné ----------------
+// Tableau de >= 100 éléments sur un champ indexé : un index multikey sur un
+// tableau non borné explose (une entrée par élément). L'échantillon d'un
+// document relevé par la collecte doit l'exposer.
+const unboundedDocs = [];
+for (let i = 0; i < 500; i++) {
+  unboundedDocs.push({
+    owner: "o" + i,
+    tags: Array.from({ length: 150 }, (_, j) => "tag_" + i + "_" + j)
+  });
+}
+target.getCollection("mg_seed_unbounded").insertMany(unboundedDocs);
+target.getCollection("mg_seed_unbounded").createIndex({ tags: 1 }, { name: "ix_seed_tags" });
+log("mg_seed_unbounded : 500 documents, index multikey sur 'tags' (150 éléments)");
+
+// --- 5e. L11.6 — Validateurs : un valideur cohérent ------------------------
+// Collection AVEC valideur correct : doit être reconnue comme protégée.
+try {
+  target.createCollection("mg_seed_validated", {
+    validator: {
+      $jsonSchema: {
+        bsonType: "object",
+        required: ["name", "status"],
+        properties: {
+          name: { bsonType: "string" },
+          status: { enum: ["active", "inactive"] }
+        }
+      }
+    },
+    validationLevel: "strict",
+    validationAction: "error"
+  });
+  target.getCollection("mg_seed_validated").insertOne({ name: "ok", status: "active" });
+  log("mg_seed_validated : valideur $jsonSchema strict/error posé");
+} catch (e) {
+  log("createCollection validated ignorée : " + e.message);
+}
+
+// --- 5f. L11.6 — Validateur incohérent ------------------------------------
+// Valideur présent mais DÉSACTIVÉ en pratique (validationLevel: off) et qui
+// n'alerte pas (validationAction: warn) : la validation n'est pas appliquée.
+try {
+  target.createCollection("mg_seed_badvalidator", {
+    validator: {
+      $jsonSchema: {
+        bsonType: "object",
+        required: ["never_present_field"]
+      }
+    },
+    validationLevel: "off",
+    validationAction: "warn"
+  });
+  target.getCollection("mg_seed_badvalidator").insertOne({ anything: 1 });
+  log("mg_seed_badvalidator : valideur présent mais validationLevel=off, action=warn");
+} catch (e) {
+  log("createCollection badvalidator ignorée : " + e.message);
+}
+
 
 // --- 6. Charge : scans et ratios élevés, profilage puis retour à 0 --------
 // Le profilage est activé UNIQUEMENT pour générer de vraies entrées

@@ -362,6 +362,10 @@ const hi = db.adminCommand({hostInfo: 1});
 const gpResult = db.adminCommand({getParameter: 1,
   authenticationMechanisms: 1,
   enableLocalhostAuthBypass: 1,
+  // L11.6 — TTL : le moniteur de rétention doit être actif pour que les index
+  // TTL fassent leur travail. Paramètre connu des versions supportées ; sur une
+  // version qui ne le connaît pas, la clé est simplement absente (null).
+  ttlMonitorEnabled: 1,
   "security.javascriptEnabled": 1
 });
 
@@ -518,6 +522,9 @@ print(JSON.stringify({
       pageSize: hi.extra ? hi.extra.pageSize : null
     }
   },
+  // L11.6 — TTL monitor (drapeau normalisé ; null si la version ne l'expose pas).
+  ttl_monitor_enabled: gpResult.ttlMonitorEnabled !== undefined
+    ? gpResult.ttlMonitorEnabled : null,
   parameters: gpResult
 }));
 JSEOF

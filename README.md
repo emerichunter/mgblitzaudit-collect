@@ -31,7 +31,21 @@ cluster (through `mongos`).
   are never exported: only the mechanism type (`SCRAM-SHA-256`, `X509`, ...).
 - **Sharding snapshot** (on a sharded cluster): `config.shards`,
   `config.collections` with shard keys, chunk distribution per shard, jumbo
-  chunks, balancer state, cluster version, sharded databases.
+  chunks, balancer state, cluster version, sharded databases. Advanced blocks
+  (L11.6): pending `config.rangeDeletions` (count and pending, never the
+  min/max bounds), `autoMergerIntervalSecs` cluster parameter (8.0),
+  time series collections sharded on their time field, and `getQuerySettings`
+  entries (8.0). Each is read conditionally: a key missing on a version is
+  reported `null`, never a crash.
+- **Per collection** (L11.6): `freeStorageSize`/`storageSize` fragmentation
+  ratio, `numOrphanDocs`, time series bucket counters
+  (`numBucketsClosedDueToMemoryThreshold`, `...DueToSize`, `...DueToCount`,
+  `...DueToSchemaChange`), the collection validator
+  (`_validator_present`, `validationLevel`, `validationAction`), and a
+  single-document sample of indexed array fields (field name, type and array
+  length only — never a value).
+- **TTL monitor**: the server parameter `ttlMonitorEnabled` is collected per
+  node (`ttl_monitor_enabled`), so an inoperative retention monitor is visible.
 - **Profile digest**: when the server already runs the database profiler, the
   collector exports aggregated counters per query shape (hashed shape, call
   count, `docsExamined`, `keysExamined`, `nreturned`, duration) and, for the
