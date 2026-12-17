@@ -498,6 +498,29 @@ const tickets = execQ ? {
   write: ss.wiredTiger.concurrentTransactions.write
 } : null);
 
+// G14 — Sauvegardes (configuration serveur uniquement). getCmdLineOpts renvoie
+// la configuration effective ; on ne retient QUE trois clés de stockage
+// (journalisation, dbPath, rétention oplog) : le reste (keyFile, TLS, etc.) est
+// volontairement écarté (zero-knowledge). Aucun log d'outil de sauvegarde.
+// `collected: false` si la commande est refusée (droits) — le rapport rend alors NA.
+let backupConfig = { collected: false };
+try {
+  const clo = db.adminCommand({getCmdLineOpts: 1});
+  if (clo && clo.ok === 1) {
+    const st = (clo.parsed && clo.parsed.storage) || {};
+    backupConfig = {
+      collected: true,
+      // undefined -> null : option absente du fichier = valeur par défaut du serveur.
+      journal_enabled: (st.journal && st.journal.enabled !== undefined)
+        ? st.journal.enabled : null,
+      db_path: st.dbPath !== undefined ? st.dbPath : null,
+      oplog_min_retention_hours: st.oplogMinRetentionHours !== undefined
+        ? st.oplogMinRetentionHours : null,
+      engine: st.engine !== undefined ? st.engine : null
+    };
+  }
+} catch (e) { /* droits insuffisants : collected reste false */ }
+
 print(JSON.stringify({
   _family: "node_snapshot",
   _collected_at: new Date().toISOString(),
@@ -541,6 +564,7 @@ print(JSON.stringify({
   // L11.6 — TTL monitor (drapeau normalisé ; null si la version ne l'expose pas).
   ttl_monitor_enabled: gpResult.ttlMonitorEnabled !== undefined
     ? gpResult.ttlMonitorEnabled : null,
+  backup_config: backupConfig,
   parameters: gpResult
 }));
 JSEOF
