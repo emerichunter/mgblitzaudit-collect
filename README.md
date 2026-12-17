@@ -124,12 +124,9 @@ Authentication (keyfile-protected replica set) was validated live on 6.0, 7.0,
 8.0 and 9.0 (`14 passés / 0 échoué / 4 ignorés` on 9.0.2 : the L11.6 controls
 report for real instead of `NA famille` on this build).
 
-The sharded path is validated live on **8.0.40 and 9.0.2**. The administrative
-commands it relies on (`config.shards`, `config.collections`,
-`config.chunks`, `balancerStatus`, `$collStats`) exist on 6.0 and 7.0, but the
-sharded 6.0 / 7.0 matrix has **not** been replayed yet (the version images have
-to be re-pulled and disk is tight). Until it is, treat sharded 6.0 / 7.0 as
-unverified rather than supported.
+The sharded path is validated live on **6.0.28, 7.0.50, 8.0.40 and 9.0.2**
+(identical `13/0/11` harness counters on 6.0.28 and 7.0.50, `battle-test`
+PASSED on each).
 
 Atlas and other managed offerings are not yet covered: they refuse the
 administrative commands the collector relies on, and the affected sections are
