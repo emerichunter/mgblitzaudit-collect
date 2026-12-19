@@ -64,6 +64,9 @@ cluster (through `mongos`).
   never leave the host. Collection runs automatically when `mg_collect.sh`
   reads the host itself (`/proc` readable) and not through
   `--docker-container`; `--with-os` forces it, `--no-os` disables it.
+  Schema `os` 1.1 adds the data_dir filesystem space (`fs.size_kb`, `fs.used_kb`,
+  `fs.avail_kb`, `fs.usage_percent`) measured with POSIX `df -Pk` (no python on
+  the target); fields are `null` when `df` or the data_dir is unavailable.
 
 - **Replication flow control** (L11.8): each `node_*.json` carries
   `serverStatus.flowControl` (`isLagged`, `isLaggedCount`, `isLaggedTimeMicros`,

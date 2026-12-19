@@ -167,7 +167,7 @@ bash mg_os_collect.sh --bundle BUNDLE_DIR --manifest
 | `thp.enabled` / `thp.defrag` | mode actif (`always`, `madvise`, `never`, `defer+madvise`) + ligne brute |
 | `swappiness` | `vm.swappiness` |
 | `devices[]` | nom de périphérique (`/dev/sda` sans numéro de série), `read_ahead_kb`, `rotational` |
-| `fs` | type, point de montage, options de montage, périphérique |
+| `fs` | type, point de montage, options de montage, périphérique ; **schéma os 1.1** : `size_kb`, `used_kb`, `avail_kb`, `usage_percent` (`df -Pk` du data_dir, sinon de son point de montage ; `null` si `df` absent ou data_dir illisible — l'engine rend alors NA) |
 | `numa` | nombre de nœuds en ligne, mode (`interleave`, `default`…), source |
 | `ntp` | méthode (chrony/ntpd), `synchronized`, état |
 | `mongo` | version `X.Y` lue dans `manifest.json` (jamais inventée) |

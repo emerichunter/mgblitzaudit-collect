@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-#  mgblitzaudit — Collecteur OS Linux (reglages d'hote)  v1.0
+#  mgblitzaudit — Collecteur OS Linux (reglages d'hote)  v1.1
 #  Zero-Knowledge : aucun hostname complet, aucune IP, aucun secret.
 #
 #  Ce script lit l'ETAT DU NOYAU de l'hote qui execute le collecteur et en
@@ -63,7 +63,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OS_SCHEMA="1.0"
+OS_SCHEMA="1.1"
 
 # ---------------------------------------------------------------------------
 # Aide et options
@@ -277,6 +277,33 @@ if [[ -n "$DOC_DATA_DIR" ]] && [[ -r /proc/mounts ]]; then
 fi
 if [[ -z "$FS_FSTYPE" ]]; then
   _warn "systeme de fichiers du repertoire de donnees non determine"
+fi
+
+# ---------------------------------------------------------------------------
+# Espace disque du systeme de fichiers du data_dir (schema 1.1) : df -Pk
+# (POSIX, sans python). Cible : data_dir lui-meme, sinon son point de montage.
+# Champs vides si df absent/illisible : l'engine rend alors NA.
+# ---------------------------------------------------------------------------
+FS_SIZE_KB=""; FS_USED_KB=""; FS_AVAIL_KB=""; FS_USAGE_PCT=""
+fs_usage() {
+  local target="$1" line
+  [[ -n "$target" ]] || return 1
+  [[ -d "$target" ]] || target="$FS_MOUNTPOINT"
+  [[ -n "$target" && -d "$target" ]] || return 1
+  command -v df >/dev/null 2>&1 || return 1
+  line="$(df -Pk "$target" 2>/dev/null | awk 'NR==2{print $2, $3, $4}')" || return 1
+  set -- $line
+  [[ "${1:-}" =~ ^[0-9]+$ && "${2:-}" =~ ^[0-9]+$ && "${3:-}" =~ ^[0-9]+$ && "$1" -gt 0 ]] || return 1
+  FS_SIZE_KB="$1"; FS_USED_KB="$2"; FS_AVAIL_KB="$3"
+  # Pourcentage = (taille - disponible) / taille, arrondi a 0,1 (entier x10).
+  local p10=$(( ( ($1 - $3) * 1000 + $1 / 2 ) / $1 ))
+  FS_USAGE_PCT="$(( p10 / 10 )).$(( p10 % 10 ))"
+  return 0
+}
+if fs_usage "$DOC_DATA_DIR"; then
+  _ok "FS espace : ${FS_USAGE_PCT} % utilise (${FS_AVAIL_KB} Ko libres)"
+else
+  _warn "espace disque du data_dir non mesure (df absent ou data_dir illisible)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -510,6 +537,7 @@ export OS_FS_SOURCE="$FS_SOURCE"
 export OS_FS_FSTYPE="$FS_FSTYPE"
 export OS_FS_OPTIONS="$FS_OPTIONS"
 export OS_FS_MOUNTPOINT="$FS_MOUNTPOINT"
+export OS_FS_SIZE_KB="$FS_SIZE_KB" OS_FS_USED_KB="$FS_USED_KB" OS_FS_AVAIL_KB="$FS_AVAIL_KB" OS_FS_USAGE_PCT="$FS_USAGE_PCT"
 export OS_NUMA_NODES="$NUMA_NODES"
 export OS_NUMA_MODE="$NUMA_MODE"
 export OS_NUMA_MODE_SOURCE="$NUMA_MODE_SOURCE"
@@ -589,6 +617,13 @@ def thp_block():
     return block
 
 
+def as_float(value):
+    try:
+        return float(value) if value not in (None, "") else None
+    except ValueError:
+        return None
+
+
 def fs_block():
     fstype = none_if_empty(env("OS_FS_FSTYPE"))
     block = {
@@ -598,6 +633,10 @@ def fs_block():
         "mount_point": none_if_empty(env("OS_FS_MOUNTPOINT")),
         "device": none_if_empty(env("OS_FS_SOURCE")),
         "data_dir_known": bool(env("OS_DATA_DIR")),
+        "size_kb": as_int(env("OS_FS_SIZE_KB")),
+        "used_kb": as_int(env("OS_FS_USED_KB")),
+        "avail_kb": as_int(env("OS_FS_AVAIL_KB")),
+        "usage_percent": as_float(env("OS_FS_USAGE_PCT")),
     }
     if not fstype:
         block["reason"] = (
